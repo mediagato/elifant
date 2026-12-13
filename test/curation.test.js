@@ -118,3 +118,16 @@ test('migration: pinned/archived columns added to pre-v0.6.0 brains (idempotent)
   assert.equal(all[0].archived, false);
   await fresh.close();
 });
+
+test('setMemoryPin with vouch: false pins and unpins without touching the tier (control: the default raises)', async () => {
+  await brain.init(tmpDir());
+  await brain.setMemory('vouch.md', 'seen on a page', 'test', 'instance', null, { trustTier: 'tier-3-observed-external' });
+  const row = async () => (await brain.getAllMemories()).find((m) => m.filename === 'vouch.md');
+  await brain.setMemoryPin('vouch.md', true, { vouch: false });
+  assert.deepEqual([(await row()).pinned, (await row()).trust_tier], [true, 'tier-3-observed-external']);
+  await brain.setMemoryPin('vouch.md', false, { vouch: false });
+  assert.deepEqual([(await row()).pinned, (await row()).trust_tier], [false, 'tier-3-observed-external']);
+  await brain.setMemoryPin('vouch.md', true);
+  assert.equal((await row()).trust_tier, 'tier-1-keyholder-direct');
+  await brain.close();
+});

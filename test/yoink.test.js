@@ -161,7 +161,8 @@ test('conflict policy: overwrite replaces existing rows', async () => {
   await brainB.init(dirB);
   await brainB.setState('shared_key', 'value-from-B', 'B');
 
-  const result = await brainB.importBrain({ payload: exported.payload, conflict: 'overwrite' });
+  // trust_sender: since F06 a sender nobody has trusted cannot replace a local row under any policy.
+  const result = await brainB.importBrain({ payload: exported.payload, conflict: 'overwrite', trust_sender: true });
   assert.equal(result.imported.state, 1);
   const value = await brainB.getState('shared_key');
   assert.equal(value.value, 'value-from-A', 'A should overwrite under overwrite policy');

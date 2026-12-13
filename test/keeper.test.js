@@ -95,6 +95,28 @@ test('commonThread: corpus-wide boilerplate never names a shelf', () => {
     `template words must lose to the distinctive subject, got ${thread}`);
 });
 
+test('commonThread: a leading front matter block never names a shelf (mrmags#31)', () => {
+  const block = (n) => `---\nname: note-${n}\ndescription: "a decision"\nmetadata:\n  node_type: memory\n  type: project\n---\n\n`;
+  const cluster = [block(1) + 'the garden tomatoes ripen', block(2) + 'garden compost pile turned', block(3) + 'garden fence rotting'];
+  // no outside corpus at all: nothing else could demote the block's own keys
+  const thread = keeper.commonThread(cluster);
+  assert.ok(thread.includes('garden'), `garden must name the shelf, got ${thread}`);
+  for (const k of ['name', 'description', 'metadata', 'node_type', 'memory', 'decision', 'project']) {
+    assert.ok(!thread.includes(k), `front matter word "${k}" named the shelf: ${thread}`);
+  }
+  // blocks only: the thread is empty, not the block's keys
+  assert.deepEqual(keeper.commonThread([block(1) + 'alpha one', block(2) + 'beta two', block(3) + 'gamma three']), []);
+});
+
+test('commonThread: a --- rule is left alone: at the top, not a key block, in the middle, or never closed', () => {
+  const mid = ['garden notes\n---\nsprinkler schedule\n---\nmore', 'garden sprinkler timer\n---\nsprinkler heads', 'sprinkler garden valve'];
+  assert.ok(keeper.commonThread(mid).includes('sprinkler'), 'words after a mid-note rule must still count');
+  const top = ['---\nsprinkler garden\n---\nwater', '---\nsprinkler garden\n---\nhose', '---\nsprinkler garden\n---\nvalve'];
+  assert.ok(keeper.commonThread(top).includes('sprinkler'), 'a rule at the top with no key line is not front matter');
+  const open = ['---\nname: x\nsprinkler garden', '---\nname: y\nsprinkler garden', '---\nname: z\nsprinkler garden'];
+  assert.ok(keeper.commonThread(open).includes('name'), 'a block that never closes is left as it was');
+});
+
 test('renderShelf/parseMembers round-trip', () => {
   const content = keeper.renderShelf(
     [{ filename: 'a.md', day: '2026-07-01' }, { filename: 'b.md', day: '2026-07-02' }, { filename: 'c.md', day: '2026-07-03' }],

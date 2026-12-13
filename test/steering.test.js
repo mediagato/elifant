@@ -331,7 +331,9 @@ test('SUMMON: a foreign soul\'s steering clears local provenance instead of inhe
     await brain.grantSteering('shared', { grantedBy: 'steve' });
 
     // The import must not abort, and must not let alice's row inherit steve's grant.
-    const r = await brain.importBrain({ payload, conflict: 'overwrite', allow_unsigned: true });
+    // trust_sender: since F06 an untrusted sender cannot replace a local row at all, so
+    // the caller vouches for alice here to reach the overwrite path this test guards.
+    const r = await brain.importBrain({ payload, conflict: 'overwrite', allow_unsigned: true, trust_sender: true });
     assert.equal(r.imported.steering, 1);
 
     const row = await brain.getSteering('shared');
@@ -377,7 +379,8 @@ test('elifant#15: importBrain (plain conflict modes) never lands an enabled fore
            VALUES ('foreign-rule','Local','local text','always',0,false,'instance','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')`
         );
       }
-      const r = await brain.importBrain({ payload, conflict, allow_unsigned: true });
+      // trust_sender: reach the overwrite branch (F06 refuses it to an untrusted sender).
+      const r = await brain.importBrain({ payload, conflict, allow_unsigned: true, trust_sender: true });
       assert.equal(r.imported.steering, 1, `conflict=${conflict} applied the row`);
       const row = await brain.getSteering('foreign-rule');
       assert.ok(row, `conflict=${conflict} row exists`);
@@ -414,7 +417,8 @@ test('elifant#15: importBrain conflict:"merge" never lands an enabled row, winne
 
     await brain.init(dirB);
     await putSteering('m1', 'Rule From B', locContent, 'idB'); // concurrent VV → edit-vs-edit
-    const res = await brain.importBrain({ payload, conflict: 'merge' });
+    // trust_sender: reach the merge conflict path (F06 refuses it to an untrusted sender).
+    const res = await brain.importBrain({ payload, conflict: 'merge', trust_sender: true });
     assert.equal(res.conflict_copies, 1, 'the merge conflict path ran (regression guard for the #11 crash fix)');
 
     const rows = (await brain._internal.query(

@@ -394,3 +394,78 @@ test('snapshot retention: same-bucket old snapshots are thinned to one (recent k
     assert.equal(onDisk.filter(i => i === 'snap_olda' || i === 'snap_oldb').length, 1, 'reaped tarball unlinked');
   } finally { await brain.close(); }
 });
+
+test('snapshot retention: over the cap, recent snapshots go before the older restore points', async () => {
+  const dir = tmpDir();
+  await brain.init(dir);
+  try {
+    await brain.snapshot('seed');
+    const snapDir = path.join(dir, 'snapshots');
+    const add = (id, daysAgo) => {
+      fs.writeFileSync(path.join(snapDir, `${id}.tar.gz`), 'x');
+      fs.appendFileSync(path.join(snapDir, 'index.jsonl'), JSON.stringify({ snapshot_id: id, reason: 'old', trigger: 'schedule', exported_at: new Date(Date.now() - daysAgo * 86400000).toISOString(), table_counts: {}, bytes: 1 }) + '\n');
+    };
+    const older = ['snap_monthly', 'snap_weekly', 'snap_daily'];
+    add(older[0], 400); add(older[1], 90); add(older[2], 20);
+    for (let i = 0; i < 210; i++) add(`snap_burst${String(i).padStart(3, '0')}`, 1 + (210 - i) / 1000);  // 000 is the oldest
+    await brain.snapshot('trigger-retention');
+    const ids = (await brain.listSnapshots({ limit: 1000 })).map(s => s.snapshot_id);
+    assert.equal(ids.length, 200, 'CONTROL: the cap holds');
+    assert.deepEqual(older.filter(i => !ids.includes(i)), [], 'the daily, weekly and monthly restore points survive');
+    assert.ok(!ids.includes('snap_burst000') && ids.includes('snap_burst209'), 'the oldest of the burst went, the newest stayed');
+  } finally { await brain.close(); }
+});
+
+// elifant#77. One snapshot per month, each older than the last: all are kept for their bucket, so only the cap can drop them.
+function seedMonthly(snapDir, n, firstDaysAgo) {
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const id = `snap_month${String(i).padStart(3, '0')}`;   // 000 is the newest
+    fs.writeFileSync(path.join(snapDir, `${id}.tar.gz`), 'x');
+    fs.appendFileSync(path.join(snapDir, 'index.jsonl'), JSON.stringify({ snapshot_id: id, reason: 'old', trigger: 'schedule', exported_at: new Date(Date.now() - (firstDaysAgo + i * 31) * 86400000).toISOString(), table_counts: {}, bytes: 1 }) + '\n');
+    ids.push(id);
+  }
+  return ids;
+}
+
+test('snapshot retention: when the recent pile is too small to meet the cap, the oldest restore points go next', async () => {
+  const dir = tmpDir();
+  await brain.init(dir);
+  try {
+    await brain.snapshot('seed');
+    const snapDir = path.join(dir, 'snapshots');
+    const months = seedMonthly(snapDir, 200, 200);
+    const burst = [];
+    for (let i = 0; i < 5; i++) {
+      const id = `snap_burst${i}`;
+      fs.writeFileSync(path.join(snapDir, `${id}.tar.gz`), 'x');
+      fs.appendFileSync(path.join(snapDir, 'index.jsonl'), JSON.stringify({ snapshot_id: id, reason: 'old', trigger: 'schedule', exported_at: new Date(Date.now() - (1 + i / 100) * 86400000).toISOString(), table_counts: {}, bytes: 1 }) + '\n');
+      burst.push(id);
+    }
+    await brain.snapshot('trigger-retention');   // 200 months + 5 recent + the seed (recent too) + this one = 207 kept before the cap: 6 recent drop, then 1 more
+    const ids = (await brain.listSnapshots({ limit: 1000 })).map(s => s.snapshot_id);
+    assert.equal(ids.length, 200, 'the cap holds');
+    assert.deepEqual(burst.filter(i => ids.includes(i)), [], 'the whole recent pile went first');
+    assert.deepEqual(months.filter(i => !ids.includes(i)), months.slice(-1), 'then the single oldest monthly restore point, and no other');
+  } finally { await brain.close(); }
+});
+
+test('snapshot retention: the rollback target is kept when the cap forces drops, though it is the oldest of all', async () => {
+  const dir = tmpDir();
+  await brain.init(dir);
+  try {
+    const target = await brain.snapshot('the one to merge');
+    const snapDir = path.join(dir, 'snapshots');
+    const lines = fs.readFileSync(path.join(snapDir, 'index.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    for (const r of lines) if (r.snapshot_id === target.snapshot_id) r.exported_at = new Date(Date.now() - 20000 * 86400000).toISOString();   // oldest by far
+    fs.writeFileSync(path.join(snapDir, 'index.jsonl'), lines.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const months = seedMonthly(snapDir, 205, 200);
+    const out = await brain.rollback(target.snapshot_id, 'forward-merge');   // retention runs with the target and the safety snapshot exempt
+    const ids = (await brain.listSnapshots({ limit: 1000 })).map(s => s.snapshot_id);
+    assert.equal(ids.length, 200, 'CONTROL: the cap forced drops');
+    assert.ok(months.some(i => !ids.includes(i)), 'CONTROL: some monthly restore points went');
+    assert.ok(ids.includes(target.snapshot_id), 'the target is still listed');
+    assert.ok(ids.includes(out.safety_snapshot_id), 'so is the safety snapshot');
+    assert.ok(fs.existsSync(path.join(snapDir, `${target.snapshot_id}.tar.gz`)), 'and its tarball is on disk');
+  } finally { await brain.close(); }
+});

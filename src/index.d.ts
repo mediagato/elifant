@@ -187,12 +187,18 @@ export interface ExportResult {
 /**
  * Receiver-side signature verification mode for importBrain.
  *
- * - 'verify' (default): if the manifest has a signature, verify it. If
- *   missing, accept (treats legacy v0 unsigned manifests as compatible).
+ * - 'verify' (default): a VALID signature proceeds; an INVALID one, or a data file
+ *   whose hash does not match, throws and nothing is imported. An UNSIGNED soul
+ *   throws unless the caller passes `allow_unsigned: true` (a legacy v0 soul, or
+ *   your own old export, imported on purpose).
  * - 'require': the manifest MUST be signed AND verifiable AND every
- *   file_hashes entry must match the received bytes. Anything else throws.
+ *   file_hashes entry must match the received bytes. Anything else throws, and
+ *   `allow_unsigned` does not rescue it.
  * - 'skip': do not verify even if a signature is present. Returned
- *   signature_status will be 'skipped'. For migration/debug only.
+ *   signature_status will be 'skipped'. It implies `allow_unsigned`. For
+ *   migration/debug only.
+ *
+ * An invalid signature or a payload-hash mismatch is never imported, in any mode.
  */
 export type SignatureMode = 'verify' | 'require' | 'skip';
 
@@ -200,10 +206,11 @@ export type SignatureMode = 'verify' | 'require' | 'skip';
  * Outcome of the receiver-side signature + payload-integrity check.
  *
  * - 'verified': signature OK and every file_hashes entry matches.
- * - 'invalid': signature failed OR a data file's hash did not match.
- *   Treated as a hard error under signature_mode='require'.
+ * - 'invalid': signature failed OR a data file's hash did not match. importBrain
+ *   throws and imports nothing, in every mode.
  * - 'skipped': manifest carries a signature but caller chose not to verify.
- * - 'unsigned': manifest does not carry a signature (legacy v0 only).
+ * - 'unsigned': manifest does not carry a signature (legacy v0 only). Imported
+ *   only with `allow_unsigned: true`.
  */
 export type SignatureStatus = 'verified' | 'invalid' | 'skipped' | 'unsigned';
 
@@ -221,6 +228,31 @@ export interface ImportInput {
    * Default: 'verify'.
    */
   signature_mode?: SignatureMode;
+  /**
+   * Vouch for this sender. Without it (and without tier_policy 'preserve'), a keyholder
+   * you have not trusted only ADDS rows: it never replaces or deletes a row of yours that
+   * is more trusted than its own will be once demoted, under any conflict mode.
+   */
+  trust_sender?: boolean;
+  /** Import an UNSIGNED soul (a legacy v0 soul, or your own old export) on purpose. Without it an unsigned soul throws. It does not rescue an invalid signature. */
+  allow_unsigned?: boolean;
+  /**
+   * Import a soul that looks like a replay: strictly older than the newest one already
+   * accepted from this keyholder, or the exact soul last accepted. Without it that throws.
+   */
+  allow_replay?: boolean;
+  /** Accept a deliberate signing-key rotation for an already-pinned keyholder identity. Without it a different key under a pinned identity throws. */
+  accept_key_change?: boolean;
+  /**
+   * 'demote' (default) floors a foreign soul's rows at tier-3 (observed-external); 'preserve'
+   * keeps their tiers (the attended "I trust this keyholder" import). A self round-trip always preserves.
+   */
+  tier_policy?: 'demote' | 'preserve';
+  /**
+   * Default true: take a `pre-action` snapshot before the first write. Pass false only when
+   * you have just taken your own; you then own the promise that an import can be undone.
+   */
+  snapshot?: boolean;
 }
 
 /** Per-table import counts. */
@@ -238,12 +270,21 @@ export interface ImportResult {
   conflicts: number;
   /** `merge` policy only: count of concurrent-edit losers preserved as `<key>.conflict-<hash>` copies. */
   conflict_copies?: number;
+  /**
+   * Rows an UNTRUSTED sender was not allowed to apply because they would have replaced
+   * or deleted a more-trusted local row (also counted in `skipped`). Greater than zero
+   * means "their soul disagreed with yours and yours was kept": offer trust_sender.
+   * A `brain_meta` value the local brain already holds (such as its name) is counted here for an untrusted sender, but
+   * trust_sender does not replace it: metadata conflicts are skipped whatever the trust or the conflict policy.
+   */
+  refused_untrusted: number;
   manifest: SoulManifest;
   /**
    * Outcome of the signature + payload-integrity check. See SignatureStatus.
    * Treat anything other than 'verified' as "I do not know who created this
-   * data" — the import still applied any non-conflicting rows for forward
-   * compatibility, but downstream consumers should gate trust on this value.
+   * data". An invalid soul never reaches a result (it throws), so on a result this
+   * is 'verified', 'skipped' (the caller chose not to verify) or 'unsigned'
+   * (the caller passed allow_unsigned); downstream consumers should gate trust on it.
    */
   signature_status: SignatureStatus;
   /**
@@ -252,6 +293,8 @@ export interface ImportResult {
    * Present when the import carried a signed manifest.
    */
   sender_trust?: string;
+  /** The `pre-action` snapshot taken before this import wrote anything; null when `snapshot: false` was passed. */
+  snapshot_id: string | null;
 }
 
 // ── SNAPSHOT / ROLLBACK / HEALTH (v0.3 — protocol v0.1) ───────────────────
@@ -444,18 +487,48 @@ export function getName(): Promise<string>;
 /** Set this brain's display name. */
 export function setName(name: string): Promise<void>;
 
+/** The lowercase name tokens that mean the keyholder ([] when never set). 0.27.0. */
+export function getOwnerNames(): Promise<string[]>;
+
+/**
+ * Say which names mean the keyholder, so a memory that names them is not held
+ * as being about someone else (the Guard's one seam, 0.27.0). Replaces the
+ * list; `[]` clears it. Letters only, at most 12 tokens; throws on a pronoun
+ * or a relation noun. Local to this brain: it does not travel in an export.
+ */
+export function setOwnerNames(names: string | readonly string[]): Promise<string[]>;
+
 // ── State (key/value) ─────────────────────────────────────────────────────
 
 /** Get a state row by key. Returns null if not found. */
 export function getState(key: string): Promise<StateRow | null>;
 
-/** Upsert a state row. */
-export function setState(key: string, value: string, updatedBy?: string): Promise<void>;
+/** The valid trust-tier names, most trusted first. A caller may state any of them except `tier-2-synthesized`, which the Mind owns. */
+export const TRUST_TIERS: readonly ['tier-1-keyholder-direct', 'tier-2-synthesized', 'tier-3-observed-external', 'tier-4-raw-exhaust'];
+
+/** Whose words a write carries (setMemory, setState). Omitted, behaviour is unchanged: a new row is tier-1 and an update keeps the tier the row holds. */
+export interface WriteTierOptions {
+  /**
+   * The tier to store. An update that states a LOWER trust than the row holds lowers it. An unknown name throws,
+   * and so does `tier-2-synthesized` (the Mind owns it).
+   */
+  trustTier?: Exclude<(typeof TRUST_TIERS)[number], 'tier-2-synthesized'>;
+  /** Needed to state a MORE trusted tier than the row holds, so observed content is never lifted to keyholder-direct by accident. */
+  raise?: boolean;
+}
+
+/** Upsert a state row. Pass `{ trustTier }` as the last argument to say whose words it carries. */
+export function setState(key: string, value: string, updatedBy?: string, options?: WriteTierOptions): Promise<void>;
 
 /** Return all state rows ordered by key. */
 export function getAllState(): Promise<StateListRow[]>;
 
-/** Delete a state row. No-op if it doesn't exist. */
+/**
+ * Delete a state row. No-op if it doesn't exist or is already deleted. The delete empties
+ * the value at once and keeps only the marker that makes it propagate on sync (the key,
+ * layer, trust tier, version vector and hash). A snapshot taken before the delete keeps
+ * the old value until it expires.
+ */
 export function deleteState(key: string): Promise<void>;
 
 // -- Memory (filename/content) ---------------------------------------------
@@ -467,13 +540,18 @@ export function getMemory(filename: string): Promise<MemoryRow | null>;
  * Upsert a memory. An optional embedding (number[] of dim 384) can be
  * supplied at write time; if omitted, the row is stored without one and
  * can be filled in later via setMemoryEmbedding.
+ *
+ * `options.trustTier` says whose words this is (see WriteTierOptions). A memory
+ * written with a tier below tier-1 is not a candidate for the Mind's promotion
+ * ladder, which reads keyholder-direct rows only.
  */
 export function setMemory(
   filename: string,
   content: string,
   updatedBy?: string,
   layer?: Layer,
-  embedding?: number[] | null
+  embedding?: number[] | null,
+  options?: WriteTierOptions
 ): Promise<void>;
 
 /** Update only the embedding column for an existing memory. No-op if filename doesn't exist. */
@@ -491,8 +569,11 @@ export interface MemorySearchHit {
   content: string;
   layer: Layer;
   updated_at: string;
-  distance: number;
-  /** Present only in hybrid mode (queryText supplied): the Reciprocal-Rank-Fusion score the rows were re-ordered by. Higher = better. */
+  /** null for a text-only hit (no queryEmbedding was given): there is no cosine distance. */
+  distance: number | null;
+  /** true on a text-only hit: found by words alone. isRelevant() says it is not relevant at 'strict' (ambient injection never fires on a word match) and is relevant at 'loose'. */
+  lexical?: true;
+  /** Present only in hybrid and text-only modes (queryText supplied): the Reciprocal-Rank-Fusion score the rows were re-ordered by. Higher = better. */
   rerank_score?: number;
   /** Present only in hybrid mode. */
   pinned?: boolean;
@@ -533,10 +614,24 @@ export const RECALL_ORIGINS: Readonly<Record<RecallOrigin, boolean>>;
  * appends one row to the recall log; anything else leaves no trace. Recall
  * accounting happens in both modes — the strength LEG is hybrid-only, but a
  * recall is a recall.
+ *
+ * Text-only mode (queryText, NO queryEmbedding): ranks by the hybrid fusion
+ * without its semantic leg — lexical BM25, pin-aware recency, pin-aware strength.
+ * Only rows with a non-zero BM25 score come back, so a query that matches
+ * nothing returns [] (never the newest rows). Rows with no embedding yet ARE
+ * searchable here (the semantic and hybrid modes exclude them). Each hit has
+ * `distance: null` and `lexical: true`. Which rows are scored: every live row
+ * that contains at least one query word, most words matched first, then newest,
+ * at most 400 of them (the pool bound); a row beyond that is not scored at all.
+ * With neither queryEmbedding nor queryText it throws
+ * `searchMemories: queryEmbedding or queryText is required`. Recall counting is
+ * as on the other paths (a text-only hit passes isRelevant(hit, 'loose'), so a
+ * `recall: 'keyholder'` search counts). Feature-detect with SEARCH_TEXT_ONLY.
  */
 export function searchMemories(options: {
-  queryEmbedding: number[];
-  /** Raw query text. When provided, enables hybrid (lexical+recency+strength) reranking. */
+  /** Omit it to search by queryText alone (see "Text-only mode"). */
+  queryEmbedding?: number[] | null;
+  /** Raw query text. With queryEmbedding: enables hybrid (lexical+recency+strength) reranking. Alone: text-only search. */
   queryText?: string | null;
   k?: number;
   layer?: Layer | null;
@@ -563,11 +658,19 @@ export type RelevanceTier = 'strict' | 'loose';
  */
 export const RELEVANCE_FLOORS: Readonly<Record<RelevanceTier, number>>;
 
-/** True if a hit is relevant at the given tier (default `strict`). A hit with no numeric distance is always relevant. */
-export function isRelevant(hit: { distance?: number } | null | undefined, tier?: RelevanceTier): boolean;
+/** True when a host can call searchMemories with queryText alone (no queryEmbedding). Feature-detect on this. */
+export const SEARCH_TEXT_ONLY: true;
 
-/** Filter a hit list to those relevant at the given tier (default `strict`), order preserved. */
-export function filterRelevant<T extends { distance?: number }>(hits: T[] | null | undefined, tier?: RelevanceTier): T[];
+/**
+ * True if a hit is relevant at the given tier (default `strict`). A hit with no numeric
+ * distance (an exact-id fetch, never ranked) is always relevant, with one exception: a
+ * text-only hit (`lexical: true`) is not relevant at `strict`, so ambient injection never
+ * fires on a word match alone, and is relevant at `loose`.
+ */
+export function isRelevant(hit: { distance?: number | null; lexical?: boolean } | null | undefined, tier?: RelevanceTier): boolean;
+
+/** Filter a hit list to those relevant at the given tier (default `strict`), order preserved. Text-only hits (`lexical: true`) are dropped at `strict`. */
+export function filterRelevant<T extends { distance?: number | null; lexical?: boolean }>(hits: T[] | null | undefined, tier?: RelevanceTier): T[];
 
 // ── Reinforcement + recall history (elifant#8 / elifant#10) ───────────────
 
@@ -638,8 +741,14 @@ export type InjectDisposition = 'plain' | 'mark-third-party' | 'hold';
  * The one canonical inject-policy verdict for a memory row/search hit
  * (RELEVANCE_FLOORS-style: shells read this instead of re-deriving policy).
  * Pure and deterministic; reads no config — a permanent floor, not a dial.
+ * The optional second argument is the Guard's one seam (0.27.0): pass the
+ * tokens from getOwnerNames() and the keyholder's own name stops counting as
+ * a third party. Omitted, the verdict is exactly what it was.
  */
-export function injectDisposition(hit: { content?: string | null; trust_tier?: string | null }): InjectDisposition;
+export function injectDisposition(
+  hit: { content?: string | null; trust_tier?: string | null },
+  ctx?: { ownerNames?: readonly string[] | null },
+): InjectDisposition;
 
 /** The Nose (embedder) identity recorded in a brain. */
 export interface EmbedMeta {
@@ -660,8 +769,14 @@ export function setEmbedMeta(meta: { model?: string | null; dim?: number | null;
  * new Nose identity. DESTRUCTIVE — back up the brain dir first and re-embed after
  * (the backfill queue re-embeds the now-null rows). Returns the count of memories
  * awaiting a fresh Scent.
+ *
+ * Takes a `pre-action` snapshot BEFORE the first write and fails closed: if the snapshot
+ * cannot be taken it throws and the column is untouched. `snapshot: false` skips it, for a
+ * host that has just taken its own; the caller then owns the promise. `receipt: true`
+ * returns { count, snapshot_id } (snapshot_id is null when skipped) instead of the bare count.
  */
-export function migrateEmbedDim(newDim: number, nose?: { model?: string; version?: string }): Promise<number>;
+export function migrateEmbedDim(newDim: number, nose?: { model?: string; version?: string; snapshot?: boolean; receipt?: false }): Promise<number>;
+export function migrateEmbedDim(newDim: number, nose: { model?: string; version?: string; snapshot?: boolean; receipt: true }): Promise<{ count: number; snapshot_id: string | null }>;
 
 /**
  * Return memory metadata (NO content). Pinned rows float to the top, then
@@ -670,8 +785,11 @@ export function migrateEmbedDim(newDim: number, nose?: { model?: string; version
  */
 export function getAllMemories(options?: ListMemoriesOptions): Promise<MemoryListRow[]>;
 
-/** Toggle the pinned flag on a memory. No-op if the memory doesn't exist. */
-export function setMemoryPin(filename: string, pinned: boolean): Promise<void>;
+/**
+ * Toggle the pinned flag on a memory. No-op if the memory doesn't exist. A pin is the keyholder's vouch and raises the row to
+ * `tier-1-keyholder-direct`; pass `vouch: false` when the caller cannot speak as the keyholder, and the row keeps its tier.
+ */
+export function setMemoryPin(filename: string, pinned: boolean, options?: { vouch?: boolean }): Promise<void>;
 
 /**
  * Archival reason (elifant#9) — WHY a row was archived, not just that it was.
@@ -694,6 +812,20 @@ export const ARCHIVE_REASON: { KEYHOLDER: 'keyholder'; MIND_RETIREMENT: 'mind-re
 export function setMemoryArchive(filename: string, archived: boolean, reason?: ArchiveReason | null): Promise<void>;
 
 /**
+ * Re-file a memory under a different trust tier and change nothing else: content,
+ * dates, author, embedding and causal history stay as they were (0.27.0). The
+ * stated-write-tier rules apply unchanged — tier-2 and unknown names throw,
+ * lowering is allowed, raising needs `{ raise: true }` — and a derived row
+ * (a shelf, knowledge) is refused. A row raised into tier-1 re-enters the
+ * Keeper's neighbour queue.
+ */
+export function setMemoryTier(
+  filename: string,
+  trustTier: Exclude<(typeof TRUST_TIERS)[number], 'tier-2-synthesized'>,
+  options?: { raise?: boolean },
+): Promise<{ filename: string; from: string; to: string; changed: boolean }>;
+
+/**
  * elifant#6 follow-up — the keyholder's own "yes, these two say the same
  * fact" (typically wired to a shell's near-dup Bell resolution). Writes ONE
  * new tier-2-synthesized row naming both members; sources are never touched.
@@ -705,9 +837,17 @@ export function setMemoryArchive(filename: string, archived: boolean, reason?: A
 export function confirmDuplicate(aFilename: string, bFilename: string): Promise<{ filename: string }>;
 
 /**
- * Soft-delete a memory by filename: a tombstone (deleted_at + version-vector bump)
- * so the delete propagates on sync instead of being resurrected. Filtered from every
- * read. No-op if absent or already a tombstone.
+ * Delete a memory by filename. The delete writes a tombstone (deleted_at + version-vector
+ * bump) so it propagates on sync instead of being resurrected, and EMPTIES the row in the
+ * same statement: content '' and embedding NULL. What stays is the marker the merge reads
+ * (filename, layer, trust tier, version vector, hash columns). Filtered from every read.
+ * No-op if absent or already a tombstone.
+ *
+ * What it does not do: snapshots taken before the delete keep the old content until they
+ * expire, and rows the Keeper or the Mind derived FROM the memory (shelves, patterns,
+ * knowledge) are not rewritten. A Keeper question that quoted the memory loses the quote.
+ * A later setMemory of the same filename makes a live row again, with no vector until the
+ * backfill supplies one.
  */
 export function deleteMemory(filename: string): Promise<void>;
 
@@ -742,6 +882,8 @@ export interface AddCaptureInput {
    * armor against a producer re-sending the same payload in a loop.
    */
   allowDuplicate?: boolean;
+  /** Whose words this capture carries (a name from TRUST_TIERS other than tier-2). Stored in the capture's data as `trust_tier`; the captures table is unchanged. */
+  trustTier?: Exclude<(typeof TRUST_TIERS)[number], 'tier-2-synthesized'>;
 }
 
 export interface GetCapturesOptions {
@@ -960,8 +1102,13 @@ export function deleteReviewLesson(id: number): Promise<boolean>;
 /**
  * Idempotent seed of pattern-layer data. Returns the count of rows attempted.
  * ON CONFLICT DO NOTHING — never overwrites existing user data.
+ *
+ * Takes a `pre-action` snapshot BEFORE the first write and fails closed (a failed snapshot
+ * throws; nothing is written). `snapshot: false` skips it; the caller then owns the promise.
+ * `receipt: true` returns { count, snapshot_id } instead of the bare count.
  */
-export function seedFromSpore(sporeData: SporeData): Promise<number>;
+export function seedFromSpore(sporeData: SporeData, options?: { snapshot?: boolean; receipt?: false }): Promise<number>;
+export function seedFromSpore(sporeData: SporeData, options: { snapshot?: boolean; receipt: true }): Promise<{ count: number; snapshot_id: string | null }>;
 
 /** Return the seed timestamp or null if this brain has never been seeded. */
 export function isSeeded(): Promise<string | null>;
@@ -979,6 +1126,12 @@ export function exportBrain(options?: ExportOptions): Promise<ExportResult>;
  * The receiving bowl's substrate_identity is NEVER overwritten; the incoming
  * identity is reported in the returned manifest for audit. Conflict policy
  * per primary-key row (skip / overwrite / newer-wins; default: newer-wins).
+ *
+ * Takes a `pre-action` snapshot before the first write (its id is `snapshot_id` on the
+ * result) and fails closed: if the snapshot cannot be taken, the import throws and the
+ * store is unchanged. A soul rejected before it writes (bad signature, replay, spoofed
+ * identity, unconfirmed key change) takes none. `snapshot: false` skips it; the caller then
+ * owns the promise.
  */
 export function importBrain(input: ImportInput): Promise<ImportResult>;
 
@@ -1190,10 +1343,23 @@ export interface KeeperTickReceipt {
   /** Oversized/incoherent components broken into coherent sub-groups this tick
    *  rather than bound as one mega-shelf (0.26.0 shelf-cohesion gate). */
   componentsDecomposed: number;
-  /** Components skipped this tick for exceeding MAX_COHESION_COMPONENT_SIZE —
-   *  too large to evaluate the O(n^2) cohesion check safely; left unshelved
-   *  and flagged rather than guessed at (0.26.0). */
+  /** Components seen this tick that exceed MAX_COHESION_COMPONENT_SIZE — too
+   *  large to hand to the O(n^2) cohesion check whole (0.26.0). Since 0.27.0
+   *  such a component is split on a ladder of tighter floors rather than
+   *  skipped; see the three counts below. */
   oversizedComponentsFlagged: number;
+  /** Oversized components the tighter-floor ladder broke into at least one
+   *  part at or under the cap (0.27.0). */
+  oversizedComponentsSplit: number;
+  /** Groups still over the cap after the last floor, left unshelved (0.27.0 —
+   *  expected to stay 0; nonzero means a very large set of near-identical rows). */
+  oversizedComponentsUnsplit: number;
+  /** New shelves from a split that waited for a later tick: at most
+   *  MAX_NEW_SHELVES_FROM_SPLIT are written per tick (0.27.0). */
+  shelvesDeferred: number;
+  /** Two-member groups shed by a split, held rather than sent to the Bell as
+   *  near-dup or contradiction asks (0.27.0). */
+  pairsHeldFromSplit: number;
   /** Sub-groups a decomposition produced that still failed the whole-group
    *  cohesion ceiling and were dropped rather than shelved (0.26.0 — expected
    *  to stay 0; a nonzero value means SHELF_DECOMPOSE_CEILING is mis-tuned). */

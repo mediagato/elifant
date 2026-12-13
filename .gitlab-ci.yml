@@ -4,8 +4,15 @@
 # enough. Node is pinned to an LTS: the PGlite wasm suite is flaky on Node 24, and
 # `npm test` already forces --test-concurrency=1 (serial test files) to avoid
 # concurrent-wasm instability.
+#
+# The kernel suite takes about 52 minutes, so it runs only when the kernel could have changed
+# (src, test, scripts, the package files, this file). The daemon job runs when the daemon or the
+# kernel under it could have changed. Two cheap jobs, readme-version and readme-quickstart, always
+# run, so every merge request produces a pipeline (the merge tool requires a green one) and a README
+# edit is still checked without the long suite.
 
 stages:
+  - pack
   - test
 
 variables:
@@ -22,7 +29,154 @@ test:
     - node -v
     - npm ci
     - npm test
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: &kernel_paths
+        - src/**/*
+        - test/**/*
+        - scripts/**/*
+        - package.json
+        - package-lock.json
+        - .gitlab-ci.yml
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *kernel_paths
+
+# The daemon package (daemon/), tested against the kernel in this repo: link-kernel
+# replaces the registry copy with a link to the repo root, so the root install comes first.
+daemon:
+  stage: test
+  image: node:22
+  tags:
+    - docker
+  variables:
+    # onnxruntime-node's own postinstall can fetch GPU binaries from GitHub on Linux x64; CI embeds on the CPU.
+    ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+  # The 137 MB embedder model, cached between runs: its path is gitignored, `npm run fetch-model` fills it and verifies the
+  # sha256, and a cache hit makes that a hash check. The key names the pinned revision, so a new model is a new cache.
+  cache:
+    key: elifant-embedder-model-e9b6763023c6
+    paths:
+      - daemon/src/embed/model_nomic_int8.onnx
+  script:
+    - node -v
+    - npm ci
+    # link-kernel twice in a row: the second run removes a link, which must leave the repo root alone
+    - cd daemon && npm ci && npm run fetch-model && npm run link-kernel && npm run link-kernel && npm test
+    # A file on disk is not a file in the tarball: the model must be in what npm pack would build, at its exact size.
+    - node scripts/assert-packed.js
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: &daemon_paths
+        - daemon/**/*
+        - src/**/*
+        - package.json
+        - package-lock.json
+        - .gitlab-ci.yml
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *daemon_paths
+
+# The day-one test (elifantic/elifant#32): what a stranger does on the first day, against the PACKED tarballs and nothing else.
+# day-one-pack builds the two tarballs a release would publish (the kernel at the root, the daemon with its 137 MB model) and the test
+# script; day-one-22 and day-one-18 install ONLY those into a fresh project (no repo checkout on their path: GIT_STRATEGY none, the
+# script runs from /), run the steps in daemon/test/day-one/run.sh and keep its table and the daemon's log. Each runs `--self-test`
+# first, which must FAIL (a harness that cannot fail proves nothing). They install as root, so the job can also block github.com and
+# print what the install does without it (printed, not asserted).
+.day_one_paths: &day_one_paths
+  - daemon/**/*
+  - src/**/*
+  - package.json
+  - package-lock.json
+  - README.md
+  - .gitlab-ci.yml
+
+day-one-pack:
+  stage: pack
+  image: node:22
+  tags:
+    - docker
+  variables:
+    ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+  cache:
+    key: elifant-embedder-model-e9b6763023c6
+    paths:
+      - daemon/src/embed/model_nomic_int8.onnx
+  script:
+    - mkdir -p out
+    - npm pack --pack-destination out
+    - cd daemon && npm ci && npm run fetch-model && npm pack --pack-destination ../out && cd ..
+    - cp daemon/test/day-one/run.sh out/run.sh
+    - ls -l out
+  artifacts:
+    paths:
+      - out/
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *day_one_paths
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *day_one_paths
+
+.day-one:
+  stage: test
+  needs: [day-one-pack]
+  tags:
+    - docker
+  variables:
+    GIT_STRATEGY: none
+    NPM_CONFIG_FUND: "false"
+    NPM_CONFIG_AUDIT: "false"
+  script:
+    - node -v
+    - cp out/*.tgz /tmp/
+    - export DAY_ONE_OUT="$CI_PROJECT_DIR/day-one-out"
+    - cd /
+    # The harness has to be able to fail: its self test must exit non-zero.
+    - if DAY_ONE_OUT=/tmp/day-one-selftest bash "$CI_PROJECT_DIR/out/run.sh" --self-test; then echo "the self test passed, so this harness cannot fail"; exit 1; fi
+    - bash "$CI_PROJECT_DIR/out/run.sh"
+  artifacts:
+    when: always
+    paths:
+      - day-one-out/table.txt
+      - day-one-out/elifantd.log
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *day_one_paths
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *day_one_paths
+
+day-one-22:
+  extends: .day-one
+  image: node:22-slim
+
+day-one-18:
+  extends: .day-one
+  image: node:18-slim
+
+# Always runs: the README's version line must match package.json (a README edit must not need the long suite).
+readme-version:
+  stage: test
+  image: node:22
+  tags:
+    - docker
+  script:
+    - node -v
+    - npm ci
     - npm run check:readme-version
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# Always runs: the README quickstart, as written, must work (it must run when only README.md changes).
+readme-quickstart:
+  stage: test
+  image: node:22
+  tags:
+    - docker
+  script:
+    - node -v
+    - npm ci
+    - node --require ./test/_enable-internals.js --test test/readme-quickstart.test.js
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"

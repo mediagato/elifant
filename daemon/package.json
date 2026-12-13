@@ -1,0 +1,42 @@
+{
+  "name": "@mediagato/elifantd",
+  "version": "0.2.0",
+  "description": "The elifant daemon: the one process that owns a local brain and serves it on loopback.",
+  "main": "src/index.js",
+  "bin": {
+    "elifantd": "bin/elifantd.js"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./embed": "./src/embed/index.js",
+    "./connect": "./src/connect.js",
+    "./http": "./src/http/index.js",
+    "./bell": "./src/bell.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE",
+    "THIRD-PARTY.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "link-kernel": "node scripts/link-kernel.js",
+    "fetch-model": "node scripts/fetch-model.js",
+    "prepack": "node scripts/assert-model.js"
+  },
+  "author": "Steve Kingsley <steve@mediagato.com>",
+  "license": "BUSL-1.1",
+  "dependencies": {
+    "@mediagato/elifant": "^0.27.1"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "1.21.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

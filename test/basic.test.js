@@ -76,6 +76,24 @@ test('memory round-trip: set, get, getAll', async () => {
   await brain.close();
 });
 
+test('seedFromSpore counts only the rows it writes, and a seed that writes none keeps spore_seeded_at (elifant#22)', async () => {
+  await brain.init(tmpDir());
+  const half = { state: [{ key: 'a', value: '1' }], memories: [{ filename: 'a.md', content: 'a' }], steering: [{ id: 's-a', name: 'A', content: 'a' }] };
+  const all = {
+    state: [...half.state, { key: 'b', value: '2' }],
+    memories: [...half.memories, { filename: 'b.md', content: 'b' }],
+    steering: [...half.steering, { id: 's-b', name: 'B', content: 'b' }],
+  };
+  assert.equal(await brain.seedFromSpore(half), 3, 'a first seed counts every row');
+  const first = await brain.isSeeded();
+  await new Promise((r) => setTimeout(r, 1100));   // the stamp has whole seconds
+  assert.equal(await brain.seedFromSpore(half), 0, 'the same spore again writes nothing');
+  assert.equal(await brain.isSeeded(), first, 'and leaves the stamp');
+  assert.equal(await brain.seedFromSpore(all), 3, 'half present: the other half is counted');
+  assert.notEqual(await brain.isSeeded(), first, 'control: a seed that writes rows moves the stamp');
+  await brain.close();
+});
+
 test('seedFromSpore writes pattern-layer rows, idempotent', async () => {
   const dir = tmpDir();
   await brain.init(dir);

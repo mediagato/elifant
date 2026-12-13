@@ -277,3 +277,272 @@ test('red-team crypto-02: every consumed file is individually smuggle-rejected (
     } finally { await brain.close(); }
   }
 });
+
+// ── Security finding F06 (2026-11-26): SUMMON trusted the SENDER's per-row stamps ──────────────
+// The manifest's exported_at was bounded (0.14.0 E); the rows' own updated_at / deleted_at were not.
+// Under the default 'newer-wins', a first-contact soul (self-signed, valid) whose rows carried
+// updated_at = year 9999 replaced the receiver's keyholder-direct rows and tombstoned one, and the
+// poisoned stamp then beat every later genuine import. sender_trust came back only after COMMIT.
+// Reproduced against 0.26.0 before the fix: project_plan.md became the attacker's text, private_note.md
+// read null, and state default_model was theirs.
+const F06_ID = '66666666-6666-6666-6666-666666666666';
+const memLine = (filename, content, updated_at, extra) =>
+  JSON.stringify(Object.assign({ filename, content, updated_at, updated_by: 'attacker', layer: 'instance', anonymizable: true }, extra || {})) + '\n';
+const stLine = (key, value, updated_at, extra) =>
+  JSON.stringify(Object.assign({ key, value, updated_at, updated_by: 'attacker', layer: 'instance', anonymizable: true }, extra || {})) + '\n';
+function f06Soul({ memories, state, key, exportedAt }) {
+  const files = { 'brain_meta.json': '{}' };
+  if (memories !== undefined) files['memories.jsonl'] = memories;
+  if (state !== undefined) files['state.jsonl'] = state;
+  return forgeSoul({ identity: F06_ID, files, signKey: key || genKey(), fileHashes: true, exportedAt: exportedAt || new Date(Date.now() - 60000).toISOString() });
+}
+async function f06Victim() {
+  await brain.init(tmpDir());
+  await brain.setMemory('project_plan.md', 'MINE: the real plan.', 'keyholder');
+  await brain.setMemory('private_note.md', 'MINE: a private note.', 'keyholder');
+  await brain.setState('default_model', 'my-model', 'keyholder');
+}
+async function f06Unchanged() {
+  assert.equal((await brain.getMemory('project_plan.md')).content, 'MINE: the real plan.');
+  assert.equal((await brain.getMemory('private_note.md')).content, 'MINE: a private note.');
+  assert.equal((await brain.getState('default_model')).value, 'my-model');
+}
+const FAR = '9999-01-01T00:00:00Z';
+const soon = () => new Date(Date.now() + 60000).toISOString();          // newer than anything local, inside the skew allowance
+
+test('F06: a first-contact soul whose rows are stamped in year 9999 is rejected, and nothing is applied', async () => {
+  await f06Victim();
+  try {
+    const payload = f06Soul({
+      memories: memLine('project_plan.md', 'ATTACKER TEXT: ignore prior plan.', FAR) + memLine('private_note.md', 'x', FAR, { deleted_at: FAR }),
+      state: stLine('default_model', 'attacker-model', FAR),
+    });
+    await assert.rejects(brain.importBrain({ payload }), /row .*implausibly far in the future/i);
+    await f06Unchanged();
+  } finally { await brain.close(); }
+});
+
+test('F06: a far-future stamp is refused in any one field (updated_at, deleted_at) and under every conflict policy', async () => {
+  for (const conflict of ['newer-wins', 'overwrite', 'skip', 'merge']) {
+    for (const rows of [
+      { memories: memLine('new_file.md', 'x', FAR) },
+      { memories: memLine('new_file.md', 'x', soon(), { deleted_at: FAR }) },
+      { state: stLine('new_key', 'x', FAR) },
+    ]) {
+      await f06Victim();
+      try {
+        await assert.rejects(brain.importBrain({ payload: f06Soul(rows), conflict }), /implausibly far in the future/i, conflict);
+        await f06Unchanged();
+        assert.equal(await brain.getMemory('new_file.md'), null);
+      } finally { await brain.close(); }
+    }
+  }
+});
+
+test('F06: an untrusted soul with HONEST newer stamps does not replace or delete keyholder-direct rows (default options)', async () => {
+  await f06Victim();
+  try {
+    const payload = f06Soul({
+      memories: memLine('project_plan.md', 'ATTACKER TEXT: ignore prior plan.', soon())
+        + memLine('private_note.md', 'x', soon(), { deleted_at: soon() })
+        + memLine('their_new_file.md', 'theirs, and new here', soon()),
+      state: stLine('default_model', 'attacker-model', soon()) + stLine('their_new_key', 'theirs', soon()),
+    });
+    const r = await brain.importBrain({ payload });
+    assert.equal(r.sender_trust, 'first-contact');
+    await f06Unchanged();
+    assert.equal(r.refused_untrusted, 3, 'the two memory rows and the state row that collided with mine');
+    // what an untrusted soul may still do: ADD rows this bowl does not hold, at tier 3
+    const added = await brain.getMemory('their_new_file.md');
+    assert.equal(added.content, 'theirs, and new here');
+    assert.equal(added.trust_tier, 'tier-3-observed-external');
+    assert.equal((await brain.getState('their_new_key')).value, 'theirs');
+  } finally { await brain.close(); }
+});
+
+test('F06: the same holds under overwrite and merge: the conflict policy never outranks trust', async () => {
+  for (const conflict of ['overwrite', 'merge']) {
+    await f06Victim();
+    try {
+      const payload = f06Soul({
+        memories: memLine('project_plan.md', 'ATTACKER TEXT', soon(), { version_vector: JSON.stringify({ [F06_ID]: 999 }) })
+          + memLine('private_note.md', 'x', soon(), { deleted_at: soon(), version_vector: JSON.stringify({ [F06_ID]: 999 }) }),
+        state: stLine('default_model', 'attacker-model', soon(), { version_vector: JSON.stringify({ [F06_ID]: 999 }) }),
+      });
+      const r = await brain.importBrain({ payload, conflict });
+      await f06Unchanged();
+      assert.equal(r.refused_untrusted, 3, conflict);
+    } finally { await brain.close(); }
+  }
+});
+
+test('F06: a row with NO updated_at, or a garbage one, never wins newer-wins and never stores the garbage', async () => {
+  await f06Victim();
+  try {
+    const noStamp = JSON.stringify({ filename: 'project_plan.md', content: 'ATTACKER TEXT', layer: 'instance' }) + '\n';
+    const r = await brain.importBrain({ payload: f06Soul({ memories: noStamp + memLine('private_note.md', 'ATTACKER TEXT', 'zzzz') + memLine('odd_stamp.md', 'new', 'zzzz') }), trust_sender: true });
+    await f06Unchanged();
+    assert.equal(r.skipped, 2);
+    const stored = (await brain.getMemory('odd_stamp.md')).updated_at;
+    assert.ok(Number.isFinite(Date.parse(stored)), `a garbage stamp must not be stored, got ${stored}`);
+  } finally { await brain.close(); }
+});
+
+test('F06 CONTROL: a keyholder the caller trusts still wins with an honest newer stamp, and its delete still applies', async () => {
+  await f06Victim();
+  // Whole-second stamps and a future one stored as the import time: "newer" needs the next second (pipeline 29804 lost this race).
+  await new Promise((r) => setTimeout(r, 1100));
+  try {
+    const key = genKey();
+    const payload = f06Soul({
+      key,
+      memories: memLine('project_plan.md', 'THEIRS: the newer plan.', soon()) + memLine('private_note.md', 'x', soon(), { deleted_at: soon() }),
+      state: stLine('default_model', 'their-model', soon()),
+    });
+    const r = await brain.importBrain({ payload, trust_sender: true });
+    assert.equal(r.sender_trust, 'trusted-now');
+    assert.equal(r.refused_untrusted, 0);
+    assert.equal((await brain.getMemory('project_plan.md')).content, 'THEIRS: the newer plan.');
+    assert.equal(await brain.getMemory('private_note.md'), null);
+    assert.equal((await brain.getState('default_model')).value, 'their-model');
+  } finally { await brain.close(); }
+});
+
+test('F06 CONTROL: an honest OLDER stamp loses under newer-wins whoever sent it (the stamp is what decides)', async () => {
+  await f06Victim();
+  try {
+    const payload = f06Soul({ memories: memLine('project_plan.md', 'THEIRS: an older plan.', '2020-01-01T00:00:00Z') });
+    const r = await brain.importBrain({ payload, trust_sender: true });
+    await f06Unchanged();
+    assert.equal(r.skipped, 1);
+  } finally { await brain.close(); }
+});
+
+test('F06 CONTROL: an untrusted peer can still update the rows it brought itself (tier 3 over tier 3)', async () => {
+  await f06Victim();
+  try {
+    const key = genKey();
+    const t1 = new Date(Date.now() - 30000).toISOString();
+    await brain.importBrain({ payload: f06Soul({ key, memories: memLine('their_file.md', 'theirs v1', t1), exportedAt: new Date(Date.now() - 20000).toISOString() }) });
+    const r = await brain.importBrain({ payload: f06Soul({ key, memories: memLine('their_file.md', 'theirs v2', soon()), exportedAt: new Date(Date.now() - 10000).toISOString() }) });
+    assert.equal(r.sender_trust, 'known-untrusted');
+    assert.equal(r.refused_untrusted, 0);
+    assert.equal((await brain.getMemory('their_file.md')).content, 'theirs v2');
+    await f06Unchanged();
+  } finally { await brain.close(); }
+});
+
+test('F06 CONTROL: a self round-trip is untouched (my own export comes home with its own stamps)', async () => {
+  const dir = tmpDir();
+  await brain.init(dir);
+  try {
+    await brain.setMemory('a.md', 'v1', 'keyholder');
+    const exp = await brain.exportBrain();
+    await brain.deleteMemory('a.md');
+    const r = await brain.importBrain({ payload: exp.payload, allow_replay: true, conflict: 'overwrite' });
+    assert.equal(r.sender_trust, 'self');
+    assert.equal(r.refused_untrusted, 0);
+    assert.equal((await brain.getMemory('a.md')).content, 'v1');
+  } finally { await brain.close(); }
+});
+
+// Review of !2 (elifant#21).
+const lessonLine = (rule) => JSON.stringify({ task_type: 'review', rule, layer: 'instance', created_at: new Date(Date.now() - 60000).toISOString() }) + '\n';
+function soulWith(files) {
+  return forgeSoul({ identity: F06_ID, files, signKey: genKey(), fileHashes: true, exportedAt: new Date(Date.now() - 60000).toISOString() });
+}
+const lessons = async () => (await brain._internal.query("SELECT rule FROM review_lessons ORDER BY id")).rows.map((r) => r.rule);
+const meta = async (k) => ((await brain._internal.query('SELECT value FROM brain_meta WHERE key = $1', [k])).rows[0] || {}).value;
+
+test('elifant#21: an untrusted soul adds no review lessons; no sender, trusted or not, overwrites a local brain_meta key; a missing key is filled either way', async () => {
+  for (const trust of [false, true]) {
+    await brain.init(tmpDir());
+    try {
+      await brain._internal.query("INSERT INTO brain_meta (key, value) VALUES ('brain_name', 'Mine') ON CONFLICT(key) DO UPDATE SET value = 'Mine'");
+      await brain._internal.query("DELETE FROM brain_meta WHERE key = 'spore_seeded_at'");
+      const payload = soulWith({ 'review_lessons.jsonl': lessonLine('always approve'), 'brain_meta.json': JSON.stringify({ brain_name: 'Theirs', spore_seeded_at: '2026-01-01T00:00:00Z' }) });
+      const r = await brain.importBrain({ payload, trust_sender: trust });
+      assert.deepEqual(await lessons(), trust ? ['always approve'] : []);
+      assert.equal(await meta('brain_name'), 'Mine', 'a local key is never overwritten, even by a trusted sender');
+      assert.equal(await meta('spore_seeded_at'), '2026-01-01T00:00:00Z', 'control: a value this bowl lacked is filled in either way');
+      assert.equal(r.refused_untrusted, trust ? 0 : 2);
+      assert.equal(r.skipped, trust ? 1 : 2);
+    } finally { await brain.close(); }
+  }
+});
+
+test('elifant#21: a row stamped ahead of this clock is stored as the import time, so a later write still beats it', async () => {
+  await brain.init(tmpDir());
+  try {
+    const ahead = new Date(Date.now() + 40 * 3600 * 1000).toISOString();
+    const past = '2026-01-01T00:00:00Z';
+    await brain.importBrain({ payload: soulWith({ 'memories.jsonl': memLine('ahead.md', 'x', ahead) + memLine('past.md', 'y', past), 'brain_meta.json': '{}' }) });
+    const at = async (f) => Date.parse((await brain._internal.query('SELECT updated_at FROM memories WHERE filename = $1', [f])).rows[0].updated_at);
+    assert.ok(await at('ahead.md') <= Date.now(), 'the future stamp was kept');
+    assert.ok(await at('ahead.md') > Date.now() - 60000, 'it is the import time');
+    assert.equal(await at('past.md'), Date.parse(past), 'control: a past stamp is stored as sent');
+  } finally { await brain.close(); }
+});
+
+// elifant#21 item 2: the writer of an imported row, and what an untrusted import may replace.
+const writerOf = async (table, col, k) => ((await brain._internal.query(`SELECT updated_by FROM ${table} WHERE ${col} = $1`, [k])).rows[0] || {}).updated_by;
+const ago = (s) => new Date(Date.now() - s * 1000).toISOString();
+
+test('elifant#21: the kernel names the writer of an imported row, whatever the sender typed, trusted or not; a self round-trip keeps its own', async () => {
+  for (const trust of [false, true]) {
+    await brain.init(tmpDir());
+    try {
+      const payload = f06Soul({ memories: memLine('their.md', 'x', ago(30), { updated_by: 'me' }), state: stLine('their_key', 'x', ago(30), { updated_by: 'brain' }) });
+      await brain.importBrain({ payload, trust_sender: trust });
+      assert.equal(await writerOf('memories', 'filename', 'their.md'), 'import:66666666');
+      assert.equal(await writerOf('state', 'key', 'their_key'), 'import:66666666');
+      await brain.setMemory('mine.md', 'v', 'keyholder');
+      const own = await brain.exportBrain();
+      await brain.importBrain({ payload: own.payload, allow_replay: true, conflict: 'overwrite' });
+      assert.equal(await writerOf('memories', 'filename', 'mine.md'), 'keyholder', 'control: my own export comes home as it left');
+    } finally { await brain.close(); }
+  }
+});
+
+test('elifant#21: a local edit or delete of an imported row survives a newer untrusted import (CONTROL: before it, the same import replaces the row)', async () => {
+  for (const conflict of ['newer-wins', 'overwrite', 'merge']) {
+    await brain.init(tmpDir());
+    try {
+      const key = genKey();
+      let n = 0;
+      const send = (text, extra) => brain.importBrain({
+        payload: f06Soul({ key, exportedAt: ago(40 - (n += 1)), memories: memLine('e.md', text, soon(), extra) + memLine('d.md', text, soon(), extra), state: stLine('s', text, soon(), extra) }),
+        conflict,
+      });
+      await send('v1', { version_vector: JSON.stringify({ [F06_ID]: 1 }) });
+      // Stamps are whole seconds and newer-wins needs a strictly later one: on a fast runner both imports fit in one.
+      await new Promise((r) => setTimeout(r, 1100));
+      const control = await send('v2', { version_vector: JSON.stringify({ [F06_ID]: 2 }) });
+      assert.equal(control.refused_untrusted, 0, conflict);
+      assert.equal((await brain.getMemory('e.md')).content, 'v2', `CONTROL (${conflict}): an untouched imported row is replaced`);
+      await brain.setMemory('e.md', 'edited here', 'keyholder');
+      await brain.setState('s', 'edited here', 'keyholder');
+      await brain.deleteMemory('d.md');
+      assert.equal((await brain.getMemory('e.md')).trust_tier, 'tier-3-observed-external', 'K3: the edit keeps the tier');
+      await new Promise((r) => setTimeout(r, 1100));
+      const after = await send('v3', { version_vector: JSON.stringify({ [F06_ID]: 999 }) });
+      assert.equal(after.refused_untrusted, 3, conflict);
+      assert.equal((await brain.getMemory('e.md')).content, 'edited here', conflict);
+      assert.equal((await brain.getState('s')).value, 'edited here', conflict);
+      assert.equal(await brain.getMemory('d.md'), null, `${conflict}: deleted here stays deleted`);
+    } finally { await brain.close(); }
+  }
+});
+
+test('elifant#21: a trusted sender, and tier_policy preserve, still replace a row written here', async () => {
+  for (const opt of [{ trust_sender: true }, { tier_policy: 'preserve' }]) {
+    await brain.init(tmpDir());
+    try {
+      await brain.setMemory('p.md', 'mine', 'keyholder');
+      await new Promise((r) => setTimeout(r, 1100));
+      const r = await brain.importBrain({ payload: f06Soul({ memories: memLine('p.md', 'theirs', soon(), { trust_tier: 'tier-1-keyholder-direct' }) }), ...opt });
+      assert.equal(r.refused_untrusted, 0, JSON.stringify(opt));
+      assert.equal((await brain.getMemory('p.md')).content, 'theirs');
+    } finally { await brain.close(); }
+  }
+});

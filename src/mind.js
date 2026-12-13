@@ -382,6 +382,9 @@ function appendHistory(content, label, evidenceSummary, date, line) {
  */
 function createMind(ctx) {
   const { query, addCapture, setMemoryDerived, setMemoryArchive, getState, setState, deleteState, ts, trustTier, archiveReason } = ctx;
+  // 0.27.0 — the owner-name tokens (guard.js's one seam), read fresh for each
+  // verdict so a change takes effect on the next tick. Unwired = as before.
+  const ownerNames = typeof ctx.ownerNames === 'function' ? ctx.ownerNames : async () => [];
 
   async function _setMeta(key, value) {
     await query(
@@ -431,6 +434,7 @@ function createMind(ctx) {
        WHERE synthesized_via = ANY($1::text[]) AND deleted_at IS NULL AND archived = false`,
       [[SHELVING_VIA, CONFIRMED_VIA]]
     );
+    const guardCtx = { ownerNames: await ownerNames() }; // once per pass
     const out = [];
     for (const s of producers.rows) {
       const confirmed = s.synthesized_via === CONFIRMED_VIA;
@@ -478,7 +482,7 @@ function createMind(ctx) {
         // what the cluster is about changes the verdict with it. Applies to a
         // confirmed pair exactly as it does to a shelf — your own vouch does
         // not bypass the safety floor, only the recurrence requirement.
-        guard: promotionGuard(rows.map((r) => r.content)),
+        guard: promotionGuard(rows.map((r) => r.content), guardCtx),
       });
     }
     return out;
@@ -493,7 +497,7 @@ function createMind(ctx) {
     const r = await query(
       `SELECT content FROM memories WHERE filename = ANY($1::text[]) AND ${SOURCE_WHERE}`, [names]
     );
-    return promotionGuard(r.rows.map((row) => row.content));
+    return promotionGuard(r.rows.map((row) => row.content), { ownerNames: await ownerNames() });
   }
 
   // WHICH of a pattern's recorded refs are still live keyholder rows. Two

@@ -1,6 +1,6 @@
 {
   "name": "@mediagato/elifant",
-  "version": "0.26.0",
+  "version": "0.27.1",
   "description": "Local-first PGlite database kernel for persistent state, memories, and seed templates in Node.js applications. Signed export/import portability plus snapshot/rollback/health primitives, and the polyglot-skills layer (read + carry skills across host dialects). Reference implementation of the Elifantic protocol v0.1 storage layer.",
   "main": "src/index.js",
   "types": "src/index.d.ts",
@@ -10,7 +10,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "test": "node --require ./test/_enable-internals.js --test --test-concurrency=1 test/*.test.js",
     "check:readme-version": "node scripts/check-readme-version.js"
   },
   "keywords": [

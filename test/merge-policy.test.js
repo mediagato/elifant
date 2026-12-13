@@ -8,6 +8,12 @@
  * delete-vs-edit keeps the edit, and re-applying an export converges (no-op).
  *
  * Run with: node --test test/
+ *
+ * Since F06 (2026-11-27) a sender the keyholder has not trusted only ADDS rows: it
+ * never replaces or deletes a more-trusted local row. These two dirs model the SAME
+ * keyholder's two devices, so the tests that need A to replace or delete B's own rows
+ * (or the reverse) vouch for the other device with trust_sender:true, as a real
+ * device pairing would. The untrusted case is pinned in redteam-bypass.test.js.
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -54,7 +60,7 @@ test('merge: a delete propagates as a tombstone (dominates a stale present row)'
     await brain.close();
 
     await brain.init(b);
-    await brain.importBrain({ payload: exp1, conflict: 'merge' });
+    await brain.importBrain({ payload: exp1, conflict: 'merge', trust_sender: true });
     assert.ok(await brain.getMemory('d.md'), 'present after first sync');
     await brain.importBrain({ payload: exp2, conflict: 'merge', allow_replay: true });
     assert.equal(await brain.getMemory('d.md'), null, 'delete propagated → gone, not resurrected');
@@ -72,7 +78,7 @@ test('merge: concurrent edits → winner keeps the key, loser preserved as a con
 
     await brain.init(b);
     await brain.setMemory('shared.md', 'beta from B');      // {B:1} — concurrent, divergent
-    const res = await brain.importBrain({ payload: expA, conflict: 'merge' });
+    const res = await brain.importBrain({ payload: expA, conflict: 'merge', trust_sender: true });
     assert.equal(res.conflicts, 1);
     assert.equal(res.conflict_copies, 1, 'loser preserved as a copy');
 
@@ -118,7 +124,7 @@ test('merge: steering conflict where the LOCAL row loses does not abort the impo
     await brain.init(b);
     await putSteering('s1', 'Rule From B', locContent, 'idB'); // concurrent VV → edit-vs-edit
     // Before the fix this threw "null value in column name ... violates not-null".
-    const res = await brain.importBrain({ payload: expA, conflict: 'merge' });
+    const res = await brain.importBrain({ payload: expA, conflict: 'merge', trust_sender: true });
     assert.equal(res.conflict_copies, 1, 'local loser preserved as a conflict copy (import did not abort)');
 
     const rows = (await brain._internal.query('SELECT id, name, content FROM steering ORDER BY id')).rows;
@@ -150,7 +156,7 @@ test('merge: concurrent delete-vs-edit keeps the edit (never lose content to a d
 
     await brain.init(a);                                           // A still has m.md {A:1}
     await brain.deleteMemory('m.md');                              // {A:2} tombstone
-    await brain.importBrain({ payload: bEdit, conflict: 'merge', allow_replay: true });
+    await brain.importBrain({ payload: bEdit, conflict: 'merge', allow_replay: true, trust_sender: true });
     const got = await brain.getMemory('m.md');
     assert.ok(got, 'the edit survived a concurrent delete');
     assert.equal(got.content, 'B-edit');

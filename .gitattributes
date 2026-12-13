@@ -1,0 +1,3 @@
+# Packed as committed on every platform: a CRLF checkout would change the sizes THIRD-PARTY.md states.
+daemon/src/embed/vocab.txt -text
+daemon/src/embed/tokenizer_config.json -text

@@ -163,7 +163,28 @@ const SHELF_COHESION_CEILING = 0.30;    // whole-component mean pairwise cosine 
 // enough that near-dup/contradiction pairs stay buried in a sub-shelf instead
 // of reaching the Bell; 0.25 is strictly worse than 0.16 on both corpora.
 const SHELF_DECOMPOSE_CEILING = 0.16;   // whole-group mean a decomposed sub-group must clear to become its own shelf
-const MAX_COHESION_COMPONENT_SIZE = 500; // hard skip: bigger than this is flagged, not evaluated (O(n^2) backstop)
+const MAX_COHESION_COMPONENT_SIZE = 500; // bigger than this is never handed to the O(n^2) gate whole; since 0.27.0 it is split first
+// Oversized split (0.27.0). Until now a component over the cap was flagged and
+// SKIPPED, and skipping is not neutral: its shelf is no longer claimed, so it is
+// archived, no thought is emitted, and the librarian goes silent on exactly the
+// libraries that have the most to sort. Measured 2026-12-12 on a live brain of
+// 1,479 memories: one component of 1,400+, every tick reading
+// oversizedComponentsFlagged 1 / thoughts 0, for days. The split re-runs the same
+// single-linkage walk INSIDE the oversized component on a ladder of tighter edge
+// floors, from just under SHELF_BIND_FLOOR down to SHELF_EDGE_FLOOR (same-fact
+// territory, below which there is nothing left to separate). A part that comes
+// out at or under the cap goes through the unchanged cohesion gate like any
+// native component; a part still over the cap at the last floor stays skipped
+// and is counted. The ladder is NOT calibrated on a real oversized corpus yet —
+// the rungs are evenly spaced guesses, pinned by test/keeper-oversized.test.js
+// on synthetic geometry; re-examine against the eval harness.
+const OVERSIZED_SPLIT_FLOORS = Object.freeze([0.22, 0.18, 0.15, 0.12]);
+// A split can hand back dozens of shelves at once. New shelves that come out of
+// a split are written this many per tick and the rest wait for the next one
+// (shelving is recomputed from the whole graph each tick, so a deferred cluster
+// is simply found again). Native components are not capped — their behaviour is
+// unchanged.
+const MAX_NEW_SHELVES_FROM_SPLIT = 12;
 const QUEUE_BATCH = 50;           // bounded work per tick
 const FIRST_LIGHT_MIN_CORPUS = 8; // below this, everything is new territory — stay quiet
 const BULK_SNAPSHOT_ROWS = 100;   // kernel-ethic #11: snapshot before >100-row passes
@@ -204,9 +225,36 @@ const STOPWORDS = new Set(('a an and are as at be but by for from has have i if 
   'about after all also am any because been before can could did do does get got had he her him his how more most ' +
   'no now only other out over she should some than then there these up us use used want way well').split(' '));
 
+// A YAML front matter block at the very top of a memory ("---", key: value
+// lines, "---") is metadata the sender attached, not words the keyholder said:
+// every note from one feeder shares it, so its keys (name, description,
+// metadata, node_type) would name the shelf (mrmags#31, 465 notes, one
+// shelf of 305). Dropped for naming only; the stored text stays as sent. Only
+// a block whose first non-blank line is a "key:" and which closes within 200
+// lines counts, so a "---" rule at the top or in the middle of a note is left
+// alone, and so is a block that never closes.
+const FRONT_MATTER_MAX_LINES = 200;
+const FRONT_MATTER_KEY = /^[A-Za-z_][\w-]*\s*:/;
+function _withoutFrontMatter(text) {
+  const s = String(text || '');
+  const lines = s.split('\n');
+  if (lines[0].replace(/^﻿/, '').trimEnd() !== '---') return s;
+  const limit = Math.min(lines.length, FRONT_MATTER_MAX_LINES);
+  let sawKey = false;
+  for (let i = 1; i < limit; i++) {
+    const t = lines[i].trimEnd();
+    if (!sawKey && t.trim() !== '') {
+      if (!FRONT_MATTER_KEY.test(t)) return s;
+      sawKey = true;
+    }
+    if (t === '---' || t === '...') return sawKey ? lines.slice(i + 1).join('\n') : s;
+  }
+  return s;
+}
+
 function _tokens(text) {
   const out = new Set();
-  for (const m of String(text || '').toLowerCase().matchAll(/[a-z][a-z0-9']{2,}/g)) {
+  for (const m of _withoutFrontMatter(text).toLowerCase().matchAll(/[a-z][a-z0-9']{2,}/g)) {
     const t = m[0];
     if (!STOPWORDS.has(t)) out.add(t);
   }
@@ -236,7 +284,7 @@ function commonThread(contents, outsideContents = []) {
   // token that fails this is corpus wallpaper, and an open slot in the top-3
   // never excuses it. Ties keep the keyholder's own word order ("ice, cream",
   // not "cream, ice") — first appearance in the members wins.
-  const joined = contents.map((c) => String(c).toLowerCase()).join('\n');
+  const joined = contents.map((c) => _withoutFrontMatter(c).toLowerCase()).join('\n');
   const pos = (t) => { const i = joined.indexOf(t); return i === -1 ? Infinity : i; };
   return [...df.entries()]
     .filter(([t, n]) => n >= need && score(t, n) >= 1)
@@ -468,6 +516,30 @@ function exceedsCohesionCap(size, cap = MAX_COHESION_COMPONENT_SIZE) {
   return size > cap;
 }
 
+// Split one oversized component into parts no larger than the cap by walking the
+// same strict edges again on each tighter floor in turn (0.27.0). Pure and
+// deterministic: components() sorts its output and the floors are tried in the
+// order given. A member with no edge left under a floor drops out as a
+// singleton — the same honest silence as an isolated node. Returns
+// { parts, unsplit }: parts are at or under the cap (any size >= 2), unsplit
+// are the groups still over it after the last floor.
+function splitOversized(members, edges /* [{a, b, d}] */, cap = MAX_COHESION_COMPONENT_SIZE, floors = OVERSIZED_SPLIT_FLOORS) {
+  const parts = [];
+  let pending = [members];
+  for (const floor of floors) {
+    const next = [];
+    for (const group of pending) {
+      const inGroup = new Set(group);
+      const tight = edges.filter((e) => Number(e.d) < floor && inGroup.has(e.a) && inGroup.has(e.b));
+      for (const g of components(tight)) (exceedsCohesionCap(g.length, cap) ? next : parts).push(g);
+    }
+    pending = next;
+    if (!pending.length) break;
+  }
+  parts.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  return { parts, unsplit: pending };
+}
+
 // Match freshly computed clusters against the live shelves so a shelf keeps its
 // filename as it grows (continuity beats churn). A cluster claims the shelf it
 // overlaps most, needing >= half the smaller side; leftovers become new shelves;
@@ -508,9 +580,14 @@ function matchClusters(clusters, shelves /* [{filename, members}] */) {
  *                               touch steering — it cannot enable anything)
  *   getSteering(id)             elifant#11's read door (elifant#15: so an
  *                               already-granted rule is never re-nagged)
+ *   ownerNames()                0.27.0, optional: the tokens that mean the
+ *                               keyholder, read-only (guard.js's one seam)
  */
 function createKeeper(ctx) {
   const { query, addCapture, setMemoryDerived, setMemoryArchive, snapshot, ts, trustTier, proposeSteering, getSteering } = ctx;
+  // 0.27.0 — the owner-name tokens (guard.js's one seam). Read once per tick;
+  // a kernel that wires none behaves exactly as before.
+  const ownerNames = typeof ctx.ownerNames === 'function' ? ctx.ownerNames : async () => [];
 
   // The eligibility predicate for a SOURCE row (something the Keeper may read
   // and link): live, unarchived, not itself derived, and the keyholder's own
@@ -639,7 +716,7 @@ function createKeeper(ctx) {
 
   async function _strictEdges() {
     const r = await query(`
-      SELECT e.a_filename AS a, e.b_filename AS b FROM memory_edges e
+      SELECT e.a_filename AS a, e.b_filename AS b, e.distance AS d FROM memory_edges e
       JOIN memories ma ON ma.filename = e.a_filename AND ${sourceWhere('ma')}
       JOIN memories mb ON mb.filename = e.b_filename AND ${sourceWhere('mb')}
       WHERE e.distance < $1`, [SHELF_BIND_FLOOR]);
@@ -648,7 +725,7 @@ function createKeeper(ctx) {
 
   async function _memberDetails(filenames) {
     const r = await query(
-      `SELECT filename, content, updated_at, embedding::text AS vec FROM memories
+      `SELECT filename, content, updated_at, content_hash, embedding::text AS vec FROM memories
        WHERE filename = ANY($1::text[])`, [filenames]
     );
     const byName = new Map(r.rows.map((m) => [m.filename, m]));
@@ -663,8 +740,9 @@ function createKeeper(ctx) {
    * One bounded pass. Returns a receipt {processed, edges, firstLights,
    * shelvesWritten, shelvesArchived, thoughts, contradictions, nearDups,
    * prunedEdges, snapshotTaken, mannerMismatches, componentsDecomposed,
-   * oversizedComponentsFlagged, undecomposableGroups, at} — every number in it
-   * re-derives from the rows this tick wrote.
+   * oversizedComponentsFlagged, undecomposableGroups, oversizedComponentsSplit,
+   * oversizedComponentsUnsplit, shelvesDeferred, pairsHeldFromSplit, at} — every
+   * number in it re-derives from the rows this tick wrote.
    */
   async function tick({ batch = QUEUE_BATCH } = {}) {
     const now = ts();
@@ -673,6 +751,8 @@ function createKeeper(ctx) {
       thoughts: 0, contradictions: 0, nearDups: 0, prunedEdges: 0, snapshotTaken: false,
       mannerMismatches: 0, componentsDecomposed: 0, oversizedComponentsFlagged: 0,
       undecomposableGroups: 0,
+      // 0.27.0 — an oversized component is split, not skipped
+      oversizedComponentsSplit: 0, oversizedComponentsUnsplit: 0, shelvesDeferred: 0, pairsHeldFromSplit: 0,
     };
 
     // Plan the tick's write volume and run the snapshot guard BEFORE the first
@@ -683,6 +763,7 @@ function createKeeper(ctx) {
     // predicate as the DELETE) + the queue's edge writes (upper bound: K per
     // row) + a token for the shelf rewrites. The Mind's promotion pass rides
     // this same guard (its write volume is O(shelves) — see mind.js header).
+    const guardCtx = { ownerNames: await ownerNames() }; // read once per tick
     const queue = await _neighbourQueue(batch);
     const deadEdges = await _countDeadEdges();
     receipt.snapshotTaken = await _maybeSnapshot(deadEdges + queue.length * NEIGHBOUR_K + MIN_SHELF);
@@ -715,7 +796,8 @@ function createKeeper(ctx) {
     // allComponents also feeds the pair pass below (elifant#6/#7): a strict
     // edge that never grows past two members is exactly the case MIN_SHELF
     // was designed to exclude from shelving, not to drop on the floor.
-    const allComponents = components(await _strictEdges());
+    const strictEdges = await _strictEdges();
+    const allComponents = components(strictEdges);
 
     // Whole-component cohesion gate (0.26.0). A component big enough for
     // single-linkage chaining to have dragged in unrelated memories
@@ -729,25 +811,43 @@ function createKeeper(ctx) {
     // pass, is elifant#17's shelving-override guarantee.
     const clusters = [];       // string[][] — feeds matchClusters + the render loop unchanged
     const recoveredPairs = []; // 2-member groups pulled back out by decomposition → the pair pass
-    for (const comp of allComponents) {
-      if (comp.length < MIN_SHELF) continue;
-      if (exceedsCohesionCap(comp.length)) { receipt.oversizedComponentsFlagged++; continue; }
+    const fromSplit = new Set(); // indexes into clusters that came out of an oversized split (0.27.0)
+    // The 0.26.0 gate, unchanged, as a closure — so a part split out of an
+    // oversized component passes through the very same checks as a native one.
+    // The one difference for a split part: a pair it sheds is HELD, not sent to
+    // the Bell. A pair inside a mega-component was never an isolated two-memory
+    // question, and a split can shed hundreds of them at once.
+    const gate = async (comp, split) => {
+      const keep = (c) => { if (split) fromSplit.add(clusters.length); clusters.push(c); };
       const det = await _memberDetails(comp);
       const grouping = det.filter((d) => !crisisMatch(d.content) && d.vec != null);
-      if (grouping.length < MIN_SHELF) { clusters.push(comp); continue; }
+      if (grouping.length < MIN_SHELF) { keep(comp); return; }
       const names = grouping.map((d) => d.filename);
-      if (names.length <= SHELF_COHESION_MIN_SIZE) { clusters.push(comp); continue; }
+      if (names.length <= SHELF_COHESION_MIN_SIZE) { keep(comp); return; }
       const vecByName = new Map(grouping.map((d) => [d.filename, _parseVec(d.vec)]));
-      if (meanPairwiseCohesion(names, vecByName) <= SHELF_COHESION_CEILING) { clusters.push(comp); continue; }
+      if (meanPairwiseCohesion(names, vecByName) <= SHELF_COHESION_CEILING) { keep(comp); return; }
       receipt.componentsDecomposed++;
       for (const g of cohesiveSubclusters(names, vecByName, SHELF_DECOMPOSE_CEILING)) {
         if (g.length >= MIN_SHELF) {
           if (meanPairwiseCohesion(g, vecByName) > SHELF_COHESION_CEILING) { receipt.undecomposableGroups++; continue; }
-          clusters.push(g);
+          keep(g);
         } else if (g.length === 2) {
-          recoveredPairs.push([...g].sort());
+          if (split) receipt.pairsHeldFromSplit++; else recoveredPairs.push([...g].sort());
         }
         // singletons: dropped — same honest silence as an isolated node today
+      }
+    };
+    for (const comp of allComponents) {
+      if (comp.length < MIN_SHELF) continue;
+      if (!exceedsCohesionCap(comp.length)) { await gate(comp, false); continue; }
+      // Oversized: split on the tighter-floor ladder instead of skipping (0.27.0).
+      receipt.oversizedComponentsFlagged++;
+      const { parts, unsplit } = splitOversized(comp, strictEdges);
+      if (parts.length) receipt.oversizedComponentsSplit++;
+      receipt.oversizedComponentsUnsplit += unsplit.length;
+      for (const part of parts) {
+        if (part.length >= MIN_SHELF) await gate(part, true);
+        else if (part.length === 2) receipt.pairsHeldFromSplit++;
       }
     }
 
@@ -761,8 +861,16 @@ function createKeeper(ctx) {
     // O(history) read on a big library.
     let corpusRows = null;
 
+    let newFromSplit = 0;
     for (let ci = 0; ci < clusters.length; ci++) {
       const rawCluster = clusters[ci];
+      // 0.27.0 valve: a split can hand back dozens of clusters at once. Past
+      // MAX_NEW_SHELVES_FROM_SPLIT new shelves this tick the rest wait — nothing
+      // is written for them, so nothing is lost and the next tick finds them again.
+      if (fromSplit.has(ci) && !clusterMatched.has(ci) && newFromSplit >= MAX_NEW_SHELVES_FROM_SPLIT) {
+        receipt.shelvesDeferred++;
+        continue;
+      }
       const allDetails = await _memberDetails(rawCluster);
       // elifant#17: crisis-lexicon content NEVER blends into a derived row —
       // the shelving override. Filtered before the size gate, so a cluster
@@ -789,7 +897,7 @@ function createKeeper(ctx) {
       // shelves — a shelf is a receipted observation — but the shelf SAYS SO,
       // machine-readably, so the Mind never promotes it and inject surfaces
       // never re-voice it. Detection is guard.js's cluster-level pass.
-      const thirdParty = thirdPartyCluster(memberContents);
+      const thirdParty = thirdPartyCluster(memberContents, guardCtx);
       const members = details.map((d) => ({ filename: d.filename, day: String(d.updated_at).slice(0, 10) }));
       const content = renderShelf(members, thread, { thirdParty });
 
@@ -817,6 +925,7 @@ function createKeeper(ctx) {
         trustTier: trustTier.SYNTHESIZED, synthesizedVia: SHELVING_VIA,
       });
       receipt.shelvesWritten++;
+      if (!existing && fromSplit.has(ci)) newFromSplit++;
 
       const oldMembers = new Set(existing ? existing.members : []);
       const added = cluster.filter((m) => !oldMembers.has(m));
@@ -873,19 +982,25 @@ function createKeeper(ctx) {
       const key = pairKey(a, b);
       const kind = classifyPair(details[0].content, details[1].content);
       const sig = details.map((d) => String(d.updated_at)).join('|');
+      // updated_at is stamped to the WHOLE SECOND, so an edit that lands in the same second as the write before it
+      // leaves `sig` unchanged (the CI flake of 2026-10-03: pipeline 18103, "a content edit resets the count", 1 !== 0).
+      // The content hash is what an edit actually changes. A ledger entry written before it existed has no `hash`;
+      // that reads as unchanged, so an upgrade never re-asks every open pair, and the hash is written back below.
+      const hash = details.map((d) => String(d.content_hash || '')).join('|');
       const prior = priorPairLedger[key];
+      const unchanged = !!(prior && prior.sig === sig && (prior.hash == null || prior.hash === hash));
       // elifant#15: an occurrence is "the same still-open ask" exactly when the
       // ledger already knows this pairKey AND its content-state (sig) has not
       // moved — the identical condition the near-dup/contradiction re-ask check
       // below already uses. A sig change means the keyholder edited one side:
       // that is an ACT, not a silent ignore, so the count restarts fresh.
-      const sameOccurrence = !!(prior && prior.sig === sig);
+      const sameOccurrence = unchanged;
       const askCount = sameOccurrence ? (Number(prior.askCount) || 1) + 1 : 1;
       const firstSeen = (sameOccurrence && prior.firstSeen) ? prior.firstSeen : now;
       let mannerProposed = sameOccurrence ? !!prior.mannerProposed : false;
-      nextPairLedger[key] = { kind, sig, askCount, firstSeen, mannerProposed };
+      nextPairLedger[key] = { kind, sig, hash, askCount, firstSeen, mannerProposed };
 
-      if (!(prior && prior.sig === sig && prior.kind === kind)) {
+      if (!(unchanged && prior.kind === kind)) {
         // unchanged from before elifant#15: the original near-dup/contradiction
         // ask, asked once per pair per content-state.
         const excerptA = _excerpt(details[0].content);
@@ -993,6 +1108,8 @@ module.exports = {
   meanPairwiseCohesion,
   cohesiveSubclusters,
   exceedsCohesionCap,
+  // 0.27.0 — oversized split: pure helper, exported for the test suite
+  splitOversized,
   // elifant#6/#7 — near-dup/contradiction pair detection, pure and order-independent
   pairKey,
   hasNegation,
@@ -1006,6 +1123,7 @@ module.exports = {
   FLOORS: {
     NEIGHBOUR_K, EDGE_KEEP_FLOOR, SHELF_EDGE_FLOOR, SHELF_BIND_FLOOR, MIN_SHELF, FIRST_LIGHT_MIN_CORPUS,
     SHELF_COHESION_MIN_SIZE, SHELF_COHESION_CEILING, SHELF_DECOMPOSE_CEILING, MAX_COHESION_COMPONENT_SIZE,
+    OVERSIZED_SPLIT_FLOORS, MAX_NEW_SHELVES_FROM_SPLIT,
   },
   // elifant#15 — manner-mismatch notice: pure helper + the tunables/ids a test
   // needs to assert against without hardcoding this file's internals twice.

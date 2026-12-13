@@ -163,6 +163,41 @@ test('elifant#15: a content edit resets the count — an edit is an act, not a s
   } finally { await brain.close(); }
 });
 
+// A write stamps updated_at to the whole second (_ts()). On a fast machine an edit can land in the SAME second as
+// the write before it, so "the pair's updated_at is unchanged" cannot be the only sign that nobody touched it. This
+// is the CI flake of 2026-10-03 (pipeline 18103, the test above failed 1 !== 0): made deterministic by putting the old
+// updated_at back after the edit, which is exactly what a same-second edit looks like to the keeper.
+test('elifant#15: an edit in the SAME SECOND as the write before it still resets the count (content hash, not only updated_at)', async () => {
+  await freshBrain();
+  try {
+    await brain.setMemory('same-a.md', 'the release notes draft is stale', 'test', 'instance', nearVec(340, 1));
+    await brain.setMemory('same-b.md', 'stale release notes draft, still', 'test', 'instance', nearVec(340, 2));
+    await tickTimes(keeper.MANNER_MISMATCH_MIN_TICKS - 1);
+    const stamp = (await brain._internal.query(`SELECT updated_at FROM memories WHERE filename = 'same-b.md'`)).rows[0].updated_at;
+    await brain.setMemory('same-b.md', 'release notes draft was rewritten today', 'test', 'instance', nearVec(340, 2));
+    await brain._internal.query(`UPDATE memories SET updated_at = $1 WHERE filename = 'same-b.md'`, [stamp]);
+    const r1 = await brain.keeperTick({ mind: false });
+    assert.equal(r1.mannerMismatches, 0, 'a same-second edit was read as "nobody touched it" and the count carried on');
+  } finally { await brain.close(); }
+});
+
+test('elifant#15: a ledger written before the content hash existed is read as unchanged, not as an edit (no re-ask on upgrade)', async () => {
+  await freshBrain();
+  try {
+    await brain.setMemory('old-a.md', 'the invoice numbering is inconsistent', 'test', 'instance', nearVec(350, 1));
+    await brain.setMemory('old-b.md', 'invoice numbering inconsistent, still', 'test', 'instance', nearVec(350, 2));
+    await tickTimes(3);
+    const ledger = JSON.parse((await brain._internal.query(`SELECT value FROM brain_meta WHERE key = 'keeper_pairs'`)).rows[0].value);
+    for (const k of Object.keys(ledger)) delete ledger[k].hash;                    // the shape an old ledger has
+    await brain._internal.query(`UPDATE brain_meta SET value = $1 WHERE key = 'keeper_pairs'`, [JSON.stringify(ledger)]);
+    const before = (await brain.getCaptures({ type: 'needs-decision' })).length;
+    await tickTimes(1);
+    assert.equal((await brain.getCaptures({ type: 'needs-decision' })).length, before, 'an old ledger re-asked every open pair');
+    const after = JSON.parse((await brain._internal.query(`SELECT value FROM brain_meta WHERE key = 'keeper_pairs'`)).rows[0].value);
+    assert.ok(Object.values(after).every((e) => typeof e.hash === 'string' && e.hash.length > 0), 'the hash is written back');
+  } finally { await brain.close(); }
+});
+
 // ── grant: the keyholder's own act, correctly attributed ────────────────────
 
 test('elifant#15: grantSteering resolves the proposal with real attribution; further ticks stay quiet', async () => {

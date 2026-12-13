@@ -1,0 +1,6 @@
+node_modules
+# The bundled embedder's model (137 MB): fetched by `npm run fetch-model`, never committed. It is named HERE, at the package
+# root, on purpose: a root-level ignore is overridden by "files" in package.json (so the file still goes into the tarball),
+# while an ignore file inside src/embed/ would drop it from the tarball (measured). scripts/assert-packed.js checks.
+src/embed/model_nomic_int8.onnx
+src/embed/model_nomic_int8.onnx.part

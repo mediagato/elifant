@@ -20,6 +20,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 // v0.10.0 — the polyglot-skills layer (read + carry verbs over a host-map
 // registry). Self-contained filesystem module; exported as the `skills`
@@ -91,11 +92,33 @@ function _isWasmDeath(e) {
 function _armPGlite(db) {
   const rawQuery = db.query.bind(db);
   const rawExec = db.exec.bind(db);
+  const rawTransaction = db.transaction.bind(db);
+  // A second transaction asked for from inside an open one would wait for the one that is waiting for it (elifant#74).
+  db.transaction = (...args) => (_openTx()
+    ? Promise.reject(new Error('transaction() was called from inside an open import: use the calls the import already routes'))
+    : rawTransaction(...args));
   db.__rawQuery = rawQuery;
   db.__rawExec = rawExec;
-  db.query = (...args) => _guardedCall(rawQuery, 'query', args);
-  db.exec = (...args) => _guardedCall(rawExec, 'exec', args);
+  db.query = (...args) => { const tx = _openTx(); return _guardedCall(tx ? tx.query.bind(tx) : rawQuery, 'query', args); };
+  db.exec = (...args) => { const tx = _openTx(); return _guardedCall(tx ? tx.exec.bind(tx) : rawExec, 'exec', args); };
   return db;
+}
+
+// One long piece of work as ONE transaction (importBrain). A raw BEGIN holds the single connection only statement by
+// statement, so a write or delete made meanwhile by anyone else joined it and was lost with its rollback. transaction()
+// queues everyone else; the work's own calls, helpers included, are sent into the transaction by their async context.
+const _txContext = new AsyncLocalStorage();
+function _openTx() {
+  const held = _txContext.getStore();
+  return held && held.open ? held.tx : null;
+}
+async function _asOneTransaction(work) {
+  return _db.transaction(async (tx) => {
+    const held = { tx, open: true };
+    _rawTxnDepth++;   // a statement that dies in here is never retried on its own, outside the transaction
+    try { return await _txContext.run(held, work); }
+    finally { held.open = false; _rawTxnDepth = Math.max(0, _rawTxnDepth - 1); }
+  });
 }
 
 async function _reopen(reason) {
@@ -364,6 +387,10 @@ async function _applySchema(db) {
     await db.exec(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS content_hash TEXT;`);
     await db.exec(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS deleted_at TEXT;`);
   }
+  // K5 (elifant#43): a tombstone keeps no content. Empty the ones that predate that change, once at open; after the first
+  // open there is nothing left to match, so it is a no-op. The marker the merge reads (hash, vector clock, deleted_at) stays.
+  await db.exec(`UPDATE memories SET content = '', embedding = NULL WHERE deleted_at IS NOT NULL AND (content <> '' OR embedding IS NOT NULL);`);
+  await db.exec(`UPDATE state SET value = '' WHERE deleted_at IS NOT NULL AND value <> '';`);
 
   // Migration (0.22.0 — the Keeper, elifant#1/#2/#3). Three additions:
   //   synthesized_via  — names the producer of a derived row ('keeper/shelving-v1'),
@@ -617,6 +644,30 @@ const TRUST_TIER = {
   RAW_EXHAUST: 'tier-4-raw-exhaust',
 };
 const TIER_RANK = { 'tier-1-keyholder-direct': 1, 'tier-2-synthesized': 2, 'tier-3-observed-external': 3, 'tier-4-raw-exhaust': 4 };
+// The valid tier names, most trusted first (K3). Frozen: a host reads it, never edits it.
+const TRUST_TIERS = Object.freeze([TRUST_TIER.KEYHOLDER_DIRECT, TRUST_TIER.SYNTHESIZED, TRUST_TIER.OBSERVED_EXTERNAL, TRUST_TIER.RAW_EXHAUST]);
+
+// K3 — the tier a WRITE states (setMemory / setState `{ trustTier }`), or null when it states none.
+// Omitted, nothing changes: a new row takes the column default (tier-1) and an update keeps what the row holds.
+//   - an unknown name throws, and so does tier-2: the Mind owns that tier, a caller may not write a row as synthesized;
+//   - an update that states a LOWER trust than the row holds lowers it;
+//   - raising (a more trusted tier than the row holds) needs `raise: true`, so observed content is never
+//     lifted to keyholder-direct by accident.
+async function _statedWriteTier(table, keyCol, keyVal, options) {
+  const t = options && options.trustTier;
+  if (t === undefined || t === null) return null;
+  if (typeof t !== 'string' || !TRUST_TIERS.includes(t)) {
+    throw new Error(`unknown trust tier ${JSON.stringify(t)} (want one of ${TRUST_TIERS.join(', ')})`);
+  }
+  if (t === TRUST_TIER.SYNTHESIZED) {
+    throw new Error(`trust tier ${t} cannot be written by a caller: the Mind owns it`);
+  }
+  const ex = (await _db.query(`SELECT trust_tier FROM ${table} WHERE ${keyCol} = $1`, [keyVal])).rows[0];
+  if (ex && (TIER_RANK[t] < (TIER_RANK[ex.trust_tier] || 1)) && options.raise !== true) {
+    throw new Error(`refusing to raise ${keyVal} from ${ex.trust_tier} to ${t}: pass { trustTier, raise: true } to say so on purpose`);
+  }
+  return t;
+}
 
 // ── archived_reason (elifant#9) ────────────────────────────────────────────
 // The THIRD thing that can set `archived = true`, and the reason the boolean
@@ -647,6 +698,90 @@ function _resolveImportTier(rowTier, policy) {
   return rank < 3 ? TRUST_TIER.OBSERVED_EXTERNAL : (rowTier || TRUST_TIER.OBSERVED_EXTERNAL);
 }
 
+// ── SUMMON row gates (security finding F06, 2026-11-27) ────────────────────
+// importBrain bounded the MANIFEST's exported_at and then trusted every ROW's own
+// updated_at / deleted_at as typed by the sender, compared as text. Under the default
+// 'newer-wins' a first-contact soul (self-signed, valid) stamped year 9999 replaced the
+// receiver's keyholder-direct rows, tombstoned one, and kept that stamp, so every later
+// genuine import lost to it. A row with NO stamp won too (`'2026…' >= undefined` is
+// false). Three gates, used by every row loop:
+
+// Who wrote an imported row is the kernel's to say, never the sender's (elifant#21): `import:<first 8 of the sender's
+// identity>`, or `import:unsigned` where no signature vouches for one. A self round-trip is left exactly as exported.
+const IMPORT_WRITER = 'import:';
+function _nameImportWriter(row, isSelf, writer) {
+  if (!isSelf && row && typeof row === 'object') row.updated_by = writer;
+}
+
+// 1. A foreign row's stamps. Beyond the same skew allowance as the manifest: the whole
+//    import is refused (it runs in one transaction, so nothing is applied). Ahead of this
+//    bowl's clock but inside the allowance: stored as the import time, so it cannot hold a
+//    row against later updates (elifant#21). Garbage is
+//    never stored and never wins: updated_at/created_at fall back to this bowl's clock
+//    at write time, and a garbage deleted_at still means "deleted", stamped now. A self
+//    round-trip is left exactly as exported.
+function _sanitizeImportRowStamps(row, table, isSelf) {
+  if (isSelf || !row || typeof row !== 'object') return;
+  for (const f of ['updated_at', 'deleted_at', 'created_at']) {
+    if (row[f] === undefined || row[f] === null || row[f] === '') continue;
+    const ms = _parseStamp(row[f]);
+    if (!Number.isFinite(ms)) { row[f] = f === 'deleted_at' ? _ts() : undefined; continue; }
+    if (ms > Date.now() + REPLAY_FUTURE_SKEW_MS) {
+      throw new Error(`importBrain: refusing to import — a ${table} row carries a timestamp implausibly far in the future (clock-skew, a corrupt stamp, or an attempt to outrank every later write)`);
+    }
+    if (ms > Date.now()) row[f] = _ts();
+  }
+}
+
+// 2. newer-wins, compared as TIME. The incoming row wins only with a well-formed stamp
+//    strictly newer than the local one.
+function _incomingIsNewer(localStamp, incomingStamp) {
+  const inMs = _parseStamp(incomingStamp);
+  if (!Number.isFinite(inMs)) return false;
+  const exMs = _parseStamp(localStamp);
+  return !Number.isFinite(exMs) || inMs > exMs;
+}
+
+// newer-wins with deletes honoured (elifant#43). A delete does not touch updated_at, so comparing updated_at alone skipped
+// every incoming delete. Instead:
+//   - an incoming TOMBSTONE over a live local row wins when its deleted_at is newer than the local row's updated_at (an edit
+//     made after the delete elsewhere still wins);
+//   - an incoming LIVE row over a local tombstone wins only when its updated_at is newer than the tombstone's deleted_at, so
+//     an old copy of a row cannot bring a deleted one back;
+//   - otherwise the plain rule above. `existing` carries { updated_at, deleted_at }.
+function _newerWinsAccepts(existing, row) {
+  if (row.deleted_at && !existing.deleted_at) return _incomingIsNewer(existing.updated_at, row.deleted_at);
+  if (!row.deleted_at && existing.deleted_at) return _incomingIsNewer(existing.deleted_at, row.updated_at);
+  return _incomingIsNewer(existing.updated_at, row.updated_at);
+}
+
+// A tombstone keeps no content (K5): whatever text or value an incoming one carries is not stored. The hash is taken BEFORE this,
+// from the text, because the merge reads it.
+const _forStorage = (text, deletedAt) => (deletedAt ? '' : text);
+
+// 3. What a sender the keyholder has NOT trusted may do to a row this bowl already
+//    holds: nothing, when the local row is more trusted than the incoming row will be
+//    once demoted (a tier-3 claim never replaces a keyholder-direct row), and never a
+//    delete. It may still ADD rows this bowl does not hold, and update rows of its own
+//    tier (what it brought before). The conflict policy chooses among rows that pass;
+//    it never outranks this. The opt-ins are the caller's: trust_sender:true, or
+//    tier_policy:'preserve'.
+//    Tier alone did not protect a local edit of an imported row, which keeps tier 3
+//    (K3), so it also never replaces (elifant#21): a row whose writer is not an import
+//    (state and memories: updated_by, which the kernel assigns on every foreign row,
+//    _nameImportWriter), a row deleted here, or a steering rule proposed or granted here.
+function _untrustedRowRefused(existing, row, tierPolicy) {
+  if (row.deleted_at) return true;
+  if (!existing) return false;
+  if (tierPolicy !== 'preserve') {
+    if (existing.deleted_at || existing.granted_by || existing.origin) return true;
+    if (existing.updated_by !== undefined && !String(existing.updated_by || '').startsWith(IMPORT_WRITER)) return true;
+  }
+  const incomingRank = TIER_RANK[_resolveImportTier(row.trust_tier, tierPolicy)] || 3;
+  const localRank = TIER_RANK[existing.trust_tier] || 1;
+  return localRank < incomingRank;
+}
+
 function _ensure() {
   if (!_ready) throw new Error('Brain not initialized. Call init() first.');
   if (_swapInProgress) throw new Error('Brain is mid-rollback swap; retry shortly.');
@@ -672,6 +807,35 @@ async function setName(name) {
     INSERT INTO brain_meta (key, value) VALUES ('brain_name', $1)
     ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
   `, [name]);
+}
+
+// ── Owner names (0.27.0 — the Guard's one seam) ────────────────────────────
+// The tokens that mean the keyholder, so a memory that names them is not held
+// as being about someone else. Stored in brain_meta (private by default: it
+// does not travel in a YOINK, so a brain summoned onto a new device is told
+// again). Validation is guard.js's normalizeOwnerNames — letters only, a
+// handful of tokens, never a pronoun or a relation noun. Only this function
+// writes the list; the Keeper and the Mind are handed getOwnerNames and no
+// more.
+const OWNER_NAMES_KEY = 'owner_names';
+
+/** The owner-name tokens on record ([] when none were ever set). */
+async function getOwnerNames() {
+  _ensure();
+  const r = await _db.query('SELECT value FROM brain_meta WHERE key = $1', [OWNER_NAMES_KEY]);
+  if (!r.rows[0]) return [];
+  try { return _guardModule.normalizeOwnerNames(JSON.parse(r.rows[0].value)); } catch { return []; }
+}
+
+/** Say which names mean the keyholder. Replaces the list; [] clears it. Returns the tokens stored. */
+async function setOwnerNames(names) {
+  _ensure();
+  const tokens = _guardModule.normalizeOwnerNames(names);
+  await _db.query(
+    'INSERT INTO brain_meta (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value',
+    [OWNER_NAMES_KEY, JSON.stringify(tokens)]
+  );
+  return tokens;
 }
 
 // ── The Nose (embedder identity) ──────────────────────────────────────────
@@ -722,15 +886,21 @@ async function setEmbedMeta({ model = null, dim = null, version = null } = {}) {
  * empty/!current column either way). Returns the number of memories now needing
  * a fresh Scent.
  *
+ * Takes a `pre-action` snapshot BEFORE the first write, and fails closed: if the
+ * snapshot fails, this throws and the column is untouched. `snapshot: false` skips
+ * it, for a host that has just taken its own (the caller then owns the promise).
+ *
  * @param {number} newDim
- * @param {{model?: string, version?: string}} [nose] - new Nose identity to record
- * @returns {Promise<number>} count of memories awaiting re-embed
+ * @param {{model?: string, version?: string, snapshot?: boolean, receipt?: boolean}} [nose] - new Nose identity to record;
+ *   `receipt: true` returns { count, snapshot_id } instead of the bare count (snapshot_id is null when skipped)
+ * @returns {Promise<number|{count: number, snapshot_id: string|null}>} count of memories awaiting re-embed
  */
-async function migrateEmbedDim(newDim, { model = null, version = null } = {}) {
+async function migrateEmbedDim(newDim, { model = null, version = null, snapshot: wantSnapshot = true, receipt = false } = {}) {
   _ensure();
   if (!Number.isInteger(newDim) || newDim < 1) {
     throw new Error('migrateEmbedDim: newDim must be a positive integer');
   }
+  const snap = await _preBulkSnapshot(`migrateEmbedDim to ${newDim} dimensions`, wantSnapshot);
   // ATOMIC (v0.19.1): the DROP + re-ADD + Nose-meta write must all commit together
   // or not at all. A crash between them used to leave a TORN migration — the
   // embedding column re-added at the new dim while brain_meta.embed_dim still named
@@ -750,7 +920,17 @@ async function migrateEmbedDim(newDim, { model = null, version = null } = {}) {
     throw e;
   }
   const r = await _db.query('SELECT COUNT(*)::int AS n FROM memories WHERE deleted_at IS NULL');
-  return r.rows[0] ? r.rows[0].n : 0;
+  const count = r.rows[0] ? r.rows[0].n : 0;
+  return receipt ? { count, snapshot_id: snap ? snap.snapshot_id : null } : count;
+}
+
+// Elifantic spec: a snapshot MUST be taken before a blast-radius operation (K4). importBrain, seedFromSpore and
+// migrateEmbedDim call this BEFORE their first write. It FAILS CLOSED, as the Keeper does: if the snapshot cannot be
+// taken it throws, so the caller's operation throws before it has written anything. `false` (a host that has just
+// taken its own) returns null, and the caller then owns the promise.
+async function _preBulkSnapshot(operation, wanted) {
+  if (wanted === false) return null;
+  return snapshot(`before ${operation}`, { trigger: 'pre-action' });
 }
 
 // ── State operations ──────────────────────────────────────────────────────
@@ -792,20 +972,23 @@ async function _stampWrite(table, keyCol, keyVal, content) {
   return { vv: _vvStringify(_vvBump(cur && cur.version_vector, deviceId)), hash: newHash };
 }
 
-async function setState(key, value, updatedBy = 'brain') {
+// `options.trustTier` / `options.raise`: see _statedWriteTier. Omitted, the write is exactly what it always was.
+async function setState(key, value, updatedBy = 'brain', options = {}) {
   _ensure();
+  const tier = await _statedWriteTier('state', 'key', key, options);
   const { vv, hash } = await _stampWrite('state', 'key', key, value);
   await _db.query(`
-    INSERT INTO state (key, value, updated_by, updated_at, version_vector, content_hash)
-    VALUES ($1, $2, $3, $4, $5, $6)
+    INSERT INTO state (key, value, updated_by, updated_at, version_vector, content_hash, trust_tier)
+    VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::text, 'tier-1-keyholder-direct'))
     ON CONFLICT(key) DO UPDATE SET
       value = EXCLUDED.value,
       updated_by = EXCLUDED.updated_by,
       updated_at = EXCLUDED.updated_at,
       version_vector = EXCLUDED.version_vector,
       content_hash = EXCLUDED.content_hash,
+      trust_tier = COALESCE($7::text, state.trust_tier),
       deleted_at = NULL
-  `, [key, value, updatedBy, _ts(), vv, hash]);
+  `, [key, value, updatedBy, _ts(), vv, hash, tier]);
 }
 
 async function getAllState() {
@@ -818,13 +1001,14 @@ async function deleteState(key) {
   _ensure();
   // Soft-delete: a tombstone (deleted_at set + version-vector bumped) so the delete
   // propagates as a causal event and dominates a stale present-row on another device,
-  // instead of a hard DELETE that the next merge silently resurrects. Idempotent: a
-  // missing key or an existing tombstone is left alone (no double-bump).
+  // instead of a hard DELETE that the next merge silently resurrects. K5: the same statement
+  // empties the value (''); the marker the merge reads (key, layer, trust_tier, version vector,
+  // content_hash) stays. Idempotent: a missing key or an existing tombstone is left alone (no double-bump).
   const deviceId = await _localDeviceId();
   const ex = await _db.query('SELECT version_vector, deleted_at FROM state WHERE key = $1', [key]);
   if (!ex.rows[0] || ex.rows[0].deleted_at) return;
   const vv = _vvStringify(_vvBump(ex.rows[0].version_vector, deviceId));
-  await _db.query('UPDATE state SET deleted_at = $1, version_vector = $2 WHERE key = $3', [_ts(), vv, key]);
+  await _db.query("UPDATE state SET deleted_at = $1, version_vector = $2, value = '' WHERE key = $3", [_ts(), vv, key]);
 }
 
 // ── Memory operations ─────────────────────────────────────────────────────
@@ -972,8 +1156,11 @@ async function _nearDupEdges(filenames) {
   return adj;
 }
 
-async function setMemory(filename, content, updatedBy = 'brain', layer = 'instance', embedding = null) {
+// `options.trustTier` / `options.raise` (K3): say whose words this write carries. See _statedWriteTier. Omitted, the
+// write is exactly what it always was: a new row is tier-1, an update keeps the tier the row holds.
+async function setMemory(filename, content, updatedBy = 'brain', layer = 'instance', embedding = null, options = {}) {
   _ensure();
+  const tier = await _statedWriteTier('memories', 'filename', filename, options);
   const { vv, hash } = await _stampWrite('memories', 'filename', filename, content);
   if (embedding == null) {
     // No new vector supplied. If the CONTENT changed, the old vector must go
@@ -987,8 +1174,8 @@ async function setMemory(filename, content, updatedBy = 'brain', layer = 'instan
     // per-row watermark) follows the same rule: changed content = stale
     // neighbours, so the row re-enters the neighbour queue.
     await _db.query(`
-      INSERT INTO memories (filename, content, updated_by, updated_at, layer, version_vector, content_hash)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      INSERT INTO memories (filename, content, updated_by, updated_at, layer, version_vector, content_hash, trust_tier)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text, 'tier-1-keyholder-direct'))
       ON CONFLICT(filename) DO UPDATE SET
         content = EXCLUDED.content,
         updated_by = EXCLUDED.updated_by,
@@ -1000,8 +1187,9 @@ async function setMemory(filename, content, updatedBy = 'brain', layer = 'instan
         neighbours_at = CASE WHEN memories.content_hash IS DISTINCT FROM EXCLUDED.content_hash
                              THEN NULL ELSE memories.neighbours_at END,
         content_hash = EXCLUDED.content_hash,
+        trust_tier = COALESCE($8::text, memories.trust_tier),
         deleted_at = NULL
-    `, [filename, content, updatedBy, _ts(), layer, vv, hash]);
+    `, [filename, content, updatedBy, _ts(), layer, vv, hash, tier]);
     return;
   }
   // NOT guarded here on purpose (see the near-dup guard section above
@@ -1027,8 +1215,8 @@ async function setMemory(filename, content, updatedBy = 'brain', layer = 'instan
   // computed against the vector this one replaces.
   const vec = _vectorLiteral(embedding);
   await _db.query(`
-    INSERT INTO memories (filename, content, updated_by, updated_at, layer, embedding, version_vector, content_hash)
-    VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8)
+    INSERT INTO memories (filename, content, updated_by, updated_at, layer, embedding, version_vector, content_hash, trust_tier)
+    VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, COALESCE($9::text, 'tier-1-keyholder-direct'))
     ON CONFLICT(filename) DO UPDATE SET
       content = EXCLUDED.content,
       updated_by = EXCLUDED.updated_by,
@@ -1038,8 +1226,9 @@ async function setMemory(filename, content, updatedBy = 'brain', layer = 'instan
       neighbours_at = NULL,
       version_vector = EXCLUDED.version_vector,
       content_hash = EXCLUDED.content_hash,
+      trust_tier = COALESCE($9::text, memories.trust_tier),
       deleted_at = NULL
-  `, [filename, content, updatedBy, _ts(), layer, vec, vv, hash]);
+  `, [filename, content, updatedBy, _ts(), layer, vec, vv, hash, tier]);
 }
 
 // Stamped write for a DERIVED row (the Keeper's shelves; future producers).
@@ -1100,10 +1289,52 @@ async function _setMemoryDerived(filename, content, { updatedBy = 'keeper', laye
 // to the backfill queue every sweep) for no real benefit — searchMemories'
 // own collapse (the other half of this fix) is what keeps a reinforced pair
 // from surfacing together, regardless of which path supplied the vector.
-async function setMemoryEmbedding(filename, embedding) {
+// Returns false, and writes nothing, when the row is gone or deleted, or when `options.ifContent` is given and the row
+// no longer holds that text: an embed takes time, and its vector belongs only to the text it was made from.
+/**
+ * Re-file a memory under a different trust tier and change nothing else (0.27.0).
+ * Content, dates, author, embedding and causal history stay exactly as they were —
+ * which is the point: a re-save through setMemory would stamp the row as written
+ * today, and a library re-filing months of observed logs would make all of them
+ * look new to every age-based reader (recency ranking, decay, the bowl).
+ *
+ * The rules are the stated-write-tier rules (K3), unchanged: an unknown tier and
+ * tier-2 are refused (the Mind owns tier-2); lowering is allowed; raising needs
+ * { raise: true }. A derived row (synthesized_via set) is refused — its tier is
+ * the Keeper's or the Mind's, never a caller's. A row raised INTO tier-1 has its
+ * neighbour watermark cleared so the Keeper reads it; a row lowered out of tier-1
+ * needs nothing here — the Keeper's own prune drops its edges on the next tick,
+ * behind the snapshot guard.
+ *
+ * Returns { filename, from, to, changed }.
+ */
+async function setMemoryTier(filename, trustTier, options = {}) {
+  _ensure();
+  if (typeof trustTier !== 'string') throw new Error('setMemoryTier: a trust tier name is required');
+  const row = (await _db.query(
+    'SELECT trust_tier, synthesized_via FROM memories WHERE filename = $1 AND deleted_at IS NULL', [filename]
+  )).rows[0];
+  if (!row) throw new Error(`setMemoryTier: no live memory named ${JSON.stringify(filename)}`);
+  if (row.synthesized_via) {
+    throw new Error(`setMemoryTier: ${filename} is a derived row (${row.synthesized_via}); its tier is not a caller's to change`);
+  }
+  const tier = await _statedWriteTier('memories', 'filename', filename, { trustTier, raise: options.raise === true });
+  if (tier === row.trust_tier) return { filename, from: row.trust_tier, to: tier, changed: false };
+  await _db.query(
+    `UPDATE memories SET trust_tier = $2,
+       neighbours_at = CASE WHEN $2 = '${TRUST_TIER.KEYHOLDER_DIRECT}' THEN NULL ELSE neighbours_at END
+     WHERE filename = $1 AND deleted_at IS NULL`, [filename, tier]
+  );
+  return { filename, from: row.trust_tier, to: tier, changed: true };
+}
+
+async function setMemoryEmbedding(filename, embedding, options = {}) {
   _ensure();
   const vec = _vectorLiteral(embedding);
-  const self = await _db.query('SELECT trust_tier, layer FROM memories WHERE filename = $1', [filename]);
+  const expected = typeof options.ifContent === 'string' ? options.ifContent : null;
+  const stillThat = 'filename = $1 AND deleted_at IS NULL AND ($2::text IS NULL OR content = $2)';
+  const self = await _db.query(`SELECT trust_tier, layer FROM memories WHERE ${stillThat}`, [filename, expected]);
+  if (!self.rows[0]) return false;
   // Only guard a plain tier-1 keyholder-direct row's OWN embed. Without this,
   // backfilling a synthesized shelf/knowledge row (getMemoriesNeedingEmbedding
   // has no tier filter, so one CAN reach here un-embedded) would "detect" a
@@ -1120,10 +1351,11 @@ async function setMemoryEmbedding(filename, embedding) {
   }
   // A replaced vector stales the neighbour set too — the Keeper's per-row
   // watermark resets so the row re-enters the neighbour queue.
-  await _db.query(
-    'UPDATE memories SET embedding = $1::vector, neighbours_at = NULL WHERE filename = $2',
-    [vec, filename]
+  const done = await _db.query(
+    'UPDATE memories SET embedding = $1::vector, neighbours_at = NULL WHERE filename = $2 AND deleted_at IS NULL AND ($3::text IS NULL OR content = $3) RETURNING filename',
+    [vec, filename, expected]
   );
+  return done.rows.length > 0;
 }
 
 // Return up to `limit` memories that don't have an embedding yet, oldest
@@ -1137,6 +1369,13 @@ async function getMemoriesNeedingEmbedding(limit = 50) {
     [limit]
   );
   return result.rows;
+}
+
+// How many that queue holds, without reading a row of it.
+async function countMemoriesNeedingEmbedding() {
+  _ensure();
+  const result = await _db.query('SELECT count(*)::int AS n FROM memories WHERE embedding IS NULL AND deleted_at IS NULL');
+  return result.rows[0].n;
 }
 
 // List memories with optional filters and richer columns. Pinned memories
@@ -1164,10 +1403,11 @@ async function getAllMemories({ includeArchived = false, onlyArchived = false } 
 
 // Toggle the pinned flag on a memory. Pinned memories float to the top of
 // listings and (caller's choice) can be boosted in semantic recall. No-op if
-// the memory doesn't exist.
-async function setMemoryPin(filename, pinned) {
+// the memory doesn't exist. `vouch: false` is for a caller that cannot speak as
+// the keyholder (elifant#65): the pin is set and the row keeps its tier.
+async function setMemoryPin(filename, pinned, { vouch = true } = {}) {
   _ensure();
-  if (pinned) {
+  if (pinned && vouch) {
     // decision-a: a pin is the keyholder vouching directly, so it promotes the
     // memory to tier-1 (keyholder-direct). This is the ONE sanctioned re-tag path —
     // keyholder-initiated, not channel-inferred — the explicit exception to
@@ -1177,7 +1417,7 @@ async function setMemoryPin(filename, pinned) {
       [TRUST_TIER.KEYHOLDER_DIRECT, filename]
     );
   } else {
-    await _db.query('UPDATE memories SET pinned = false WHERE filename = $1', [filename]);
+    await _db.query('UPDATE memories SET pinned = $1 WHERE filename = $2', [Boolean(pinned), filename]);
   }
 }
 
@@ -1241,7 +1481,7 @@ async function confirmDuplicate(aFilename, bFilename) {
   if (_guardModule.crisisMatch(a.content) || _guardModule.crisisMatch(b.content)) {
     throw new Error('confirmDuplicate: refused — crisis-lexicon content never becomes a derived row');
   }
-  const thirdParty = _guardModule.thirdPartyCluster([a.content, b.content]);
+  const thirdParty = _guardModule.thirdPartyCluster([a.content, b.content], { ownerNames: await getOwnerNames() });
   const members = [a, b].map((r) => ({ filename: r.filename, day: String(r.updated_at).slice(0, 10) }));
   const content = _keeperModule.renderConfirmedDup(members, { thirdParty });
   let vec = null;
@@ -1409,6 +1649,13 @@ function isRelevant(hit, tier = 'strict') {
   const floor = RELEVANCE_FLOORS[tier];
   if (floor == null) throw new Error(`isRelevant: unknown relevance tier "${tier}" (want strict|loose)`);
   const d = hit && hit.distance;
+  // A text-only hit (searchMemories with no queryEmbedding) carries distance: null AND
+  // lexical: true. It has no cosine distance to floor against, so the rule below already
+  // reads it as relevant (as it reads an exact-id fetch, which was never ranked either).
+  // The one addition: a lexical hit is not relevant at 'strict', because ambient injection
+  // must never fire on a word match alone. At 'loose' (keyholder-initiated reads, and what
+  // _recordRecall counts) it is relevant.
+  if (hit && hit.lexical === true && tier === 'strict') return false;
   return typeof d !== 'number' || d < floor;
 }
 
@@ -1465,7 +1712,107 @@ function _recallCounts(origin) {
   return RECALL_ORIGINS[origin];
 }
 
+// ── Text-only search (no embedding supplied) ─────────────────────────────────
+// The semantic leg needs a query embedding and the kernel ships no embedding model, so a
+// host without one used to get "queryEmbedding is required" and no search at all. With a
+// non-empty queryText and NO queryEmbedding, rows are ranked by the same fusion as the
+// hybrid path minus the semantic leg: lexical BM25, pin-aware recency, pin-aware strength.
+//
+//   - Only rows with a NON-ZERO BM25 score come back. A query that matches nothing returns
+//     [], never "the newest rows" by recency alone — recency and strength are tie-breakers
+//     here, exactly as they are on the hybrid path, and cannot admit a row on their own.
+//   - Rows with no embedding are searchable here. The semantic and hybrid paths exclude
+//     them (`embedding IS NOT NULL`); a lexical search has no use for the vector.
+//   - `distance` is null and `lexical` is true. Never 0 and never NaN: the floors are cosine
+//     distances and a lexical hit has none. isRelevant() says a lexical hit is not relevant
+//     at 'strict' (so an ambient surface can never act on a lexical match alone) and is
+//     relevant at 'loose' (so a keyholder-initiated text recall is counted, as on main).
+//   - The BM25 corpus is the candidate pool (rows that contain a query word, at most
+//     TEXT_ONLY_POOL of them, most matched words first, then newest), as the hybrid path's
+//     corpus is its own pool. I/O is bounded either way (armor invariant 1).
+//   - No near-duplicate collapse: that is an embedding self-join and a text-only row
+//     usually has no embedding. Two identical-text rows can both be returned.
+const SEARCH_TEXT_ONLY = true;
+const TEXT_ONLY_POOL = 400;
+
+function _fuseTextOnly(rows, bm, recencyWeight, strengthWeight) {
+  const K0 = 60;
+  const ids = rows.map((r) => r.filename);
+  const recOf = Object.create(null), strOf = Object.create(null);
+  for (const r of rows) {
+    recOf[r.filename] = r.pinned ? Number.POSITIVE_INFINITY : -_ageDays(r.updated_at);
+    strOf[r.filename] = r.pinned ? Number.POSITIVE_INFINITY : (r.strength || 0);
+  }
+  const lexRank = _denseRankMap(ids, (id) => (bm[id] || 0), 'desc');
+  const recRank = _denseRankMap(ids, (id) => recOf[id], 'desc');
+  const strRank = _denseRankMap(ids, (id) => strOf[id], 'desc');
+  const score = Object.create(null);
+  for (const id of ids) {
+    score[id] = 1 / (K0 + lexRank[id])
+      + recencyWeight * (1 / (K0 + recRank[id]))
+      + strengthWeight * (1 / (K0 + strRank[id]));
+  }
+  return score;
+}
+
+async function _searchTextOnly({ queryText, k, layer, prefix, includeArchived, recencyWeight, strengthWeight }) {
+  // Tokens are [a-z0-9]+ (see _rerankToks), so they carry no LIKE metacharacter.
+  const toks = [...new Set(_rerankToks(queryText))];
+  if (!toks.length) return [];   // the query was all stop-words: nothing can score
+  const where = ['deleted_at IS NULL', 'content ILIKE ANY($1::text[])'];
+  const params = [toks.map((t) => `%${t}%`)];
+  let nextParam = 2;
+  if (!includeArchived) where.push('archived = false');
+  if (layer) { where.push(`layer = $${nextParam++}`); params.push(layer); }
+  if (prefix) { where.push(`filename LIKE $${nextParam++}`); params.push(`${prefix}%`); }
+  params.push(TEXT_ONLY_POOL);
+  const res = await _db.query(`
+    SELECT filename, content, layer, updated_at, pinned, trust_tier
+    FROM memories
+    WHERE ${where.join(' AND ')}
+    ORDER BY (SELECT count(*) FROM unnest($1::text[]) AS t(p) WHERE memories.content ILIKE t.p) DESC, updated_at DESC
+    LIMIT $${nextParam}
+  `, params);
+  const rows = res.rows.map((r) => ({
+    filename: r.filename, content: r.content, layer: r.layer,
+    updated_at: r.updated_at, pinned: r.pinned, trust_tier: r.trust_tier,
+  }));
+  if (!rows.length) return [];
+
+  const bm = _bm25(queryText, rows.map((r) => ({ id: r.filename, text: r.content })));
+  const matched = rows.filter((r) => (bm[r.filename] || 0) > 0);   // ILIKE is a substring test; BM25 is whole words
+  if (!matched.length) return [];
+
+  const acc = await _db.query(
+    'SELECT filename, access_count, last_accessed FROM memory_access WHERE filename = ANY($1::text[])',
+    [matched.map((r) => r.filename)]
+  );
+  const strengthBy = Object.create(null);
+  for (const a of acc.rows) strengthBy[a.filename] = _strengthOf(a.access_count, a.last_accessed);
+  for (const r of matched) r.strength = strengthBy[r.filename] || 0;
+
+  const score = _fuseTextOnly(matched, bm, recencyWeight, strengthWeight);
+  return matched
+    .map((r) => ({ ...r, rerank_score: score[r.filename] }))
+    .sort((a, b) => (b.rerank_score - a.rerank_score) || ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)))
+    .slice(0, k)
+    .map((r) => ({
+      filename: r.filename,
+      content: r.content,
+      layer: r.layer,
+      updated_at: r.updated_at,
+      distance: null,
+      lexical: true,
+      rerank_score: r.rerank_score,
+      pinned: r.pinned,
+      trust_tier: r.trust_tier,
+      strength: r.strength,
+    }));
+}
+
 // Semantic search over memories.
+//
+// Text-only mode (queryText, NO queryEmbedding): see the section above. distance is null.
 //
 // Base mode (queryEmbedding only): top-K rows ordered by cosine distance to the
 // query embedding (smaller = more similar) — byte-identical to pre-0.7.0.
@@ -1499,10 +1846,22 @@ function _recallCounts(origin) {
 //     the +Infinity a pinned row is given inside the fusion.
 async function searchMemories({ queryEmbedding, queryText = null, k = 5, layer = null, prefix = null, includeArchived = false, rerank = true, recencyWeight = 0.5, strengthWeight = 0.25, recall = null } = {}) {
   _ensure();
-  if (!queryEmbedding) throw new Error('searchMemories: queryEmbedding is required');
+  const hasText = typeof queryText === 'string' && queryText.trim().length > 0;
+  if (!queryEmbedding && !hasText) throw new Error('searchMemories: queryEmbedding or queryText is required');
   // Validate the origin BEFORE touching the store, so a typo'd origin fails the
   // same way on an empty brain as on a full one.
   const counts = _recallCounts(recall);
+  // No embedding model ships with the kernel, so a host with none could not search at
+  // all. Text alone takes its own path (below); the semantic and hybrid paths in this
+  // function are not touched by it.
+  if (!queryEmbedding) {
+    const out = await _searchTextOnly({ queryText, k, layer, prefix, includeArchived, recencyWeight, strengthWeight });
+    if (counts) {
+      try { await _recordRecall(recall, out, queryText, null); }
+      catch (e) { _debug(`[brain] recall bookkeeping failed: ${e.message}`); }
+    }
+    return out;
+  }
   const vec = _vectorLiteral(queryEmbedding);
 
   const doRerank = rerank && typeof queryText === 'string' && queryText.trim().length > 0;
@@ -1681,7 +2040,9 @@ function _queryFingerprint(queryText, queryEmbedding) {
     // No query text (base mode). Fingerprint the query Scent instead, rounded to
     // 3dp so floating-point noise in an otherwise identical query doesn't split
     // the group into two questions.
-    : 'v:' + queryEmbedding.map((x) => x.toFixed(3)).join(',');
+    : queryEmbedding
+      ? 'v:' + queryEmbedding.map((x) => x.toFixed(3)).join(',')
+      : 't:' + String(queryText || '').trim().toLowerCase();   // text-only, every word a stop-word
   return _sha256(basis).slice(7, 23);
 }
 
@@ -1835,14 +2196,45 @@ async function deleteMemory(filename) {
   _ensure();
   // Soft-delete: a tombstone (deleted_at set + version-vector bumped) so the delete
   // propagates as a causal event and dominates a stale present-row on another device,
-  // instead of a hard DELETE that the next merge silently resurrects. Content is
-  // retained (filtered from every read) until tombstone GC. Idempotent: a missing
-  // file or an existing tombstone is left alone (no double-bump).
+  // instead of a hard DELETE that the next merge silently resurrects.
+  // K5: the same statement EMPTIES the row — content '' and embedding NULL. What stays is only
+  // the marker the merge logic reads: filename, layer, trust_tier, the version vector and the
+  // hash columns (the merge compares vectors, liveness and content_hash, never content).
+  // Snapshots taken before the delete keep the old content until they expire, and rows the
+  // Keeper or Mind derived FROM this memory are not rewritten here. A Keeper question that
+  // quoted this memory is, because the quote is a plain copy of what was just deleted.
+  // Idempotent: a missing file or an existing tombstone is left alone (no double-bump).
   const deviceId = await _localDeviceId();
   const ex = await _db.query('SELECT version_vector, deleted_at FROM memories WHERE filename = $1', [filename]);
   if (!ex.rows[0] || ex.rows[0].deleted_at) return;
   const vv = _vvStringify(_vvBump(ex.rows[0].version_vector, deviceId));
-  await _db.query('UPDATE memories SET deleted_at = $1, version_vector = $2 WHERE filename = $3', [_ts(), vv, filename]);
+  await _db.query("UPDATE memories SET deleted_at = $1, version_vector = $2, content = '', embedding = NULL WHERE filename = $3", [_ts(), vv, filename]);
+  await _wipeQuotesOf(filename);
+}
+
+// K5 — the one place besides `memories` itself where the kernel stores a plain copy of a memory's text:
+// the Keeper's `needs-decision` captures quote the first 100 characters of both sides of a near-duplicate or
+// contradiction pair (`a.excerpt`, `b.excerpt`, `receipts.excerpts`) and the prompt that embeds them. When one
+// side is deleted its quote goes, and the prompt is replaced by a sentence saying so. The other side's quote
+// is of a live memory and stays. Everything else keyed by filename holds no text (see deleteMemory).
+const _QUOTE_WIPED_PROMPT = 'A question about two memories was asked here. One of them has since been deleted, and what it said is removed from this record.';
+async function _wipeQuotesOf(filename) {
+  const r = await _db.query(
+    `SELECT id, data FROM captures
+     WHERE source = 'keeper' AND type = 'needs-decision'
+       AND (data->'a'->>'filename' = $1 OR data->'b'->>'filename' = $1 OR (data->'receipts'->'files') @> to_jsonb($1::text))`,
+    [filename]
+  );
+  for (const row of r.rows) {
+    const d = row.data;
+    if (!d || typeof d !== 'object') continue;
+    for (const side of ['a', 'b']) if (d[side] && d[side].filename === filename) d[side].excerpt = '';
+    if (d.receipts && Array.isArray(d.receipts.files) && Array.isArray(d.receipts.excerpts)) {
+      d.receipts.files.forEach((f, i) => { if (f === filename) d.receipts.excerpts[i] = ''; });
+    }
+    d.prompt = _QUOTE_WIPED_PROMPT;
+    await _db.query('UPDATE captures SET data = $2::jsonb WHERE id = $1', [row.id, JSON.stringify(d)]);
+  }
 }
 
 /**
@@ -1923,14 +2315,27 @@ async function pruneTombstones({ olderThan } = {}) {
  * @param {Object} [cap.data] - structured payload, JSON-serializable
  * @param {string} [cap.ts] - ISO 8601 timestamp; defaults to now
  * @param {boolean} [cap.allowDuplicate=false] - store even if byte-identical to the newest (source, type) capture
+ * @param {string} [cap.trustTier] - K3: whose words this capture carries (a name from TRUST_TIERS, not tier-2); stored as data.trust_tier
  * @returns {Promise<{id: string, ts: string, deduped?: true}>} deduped is present (true) only when the write was suppressed
  */
-async function addCapture({ source, type = null, data = null, ts = null, allowDuplicate = false } = {}) {
+async function addCapture({ source, type = null, data = null, ts = null, allowDuplicate = false, trustTier = null } = {}) {
   _ensure();
   if (!source || typeof source !== 'string') {
     throw new Error('addCapture: source (string) required');
   }
   const timestamp = ts || _ts();
+  // K3: a stated trust tier travels IN the capture's data (as `trust_tier`); the captures table is unchanged.
+  // The same names as a write: unknown throws, and tier-2 (the Mind's) throws.
+  if (trustTier !== null && trustTier !== undefined) {
+    if (typeof trustTier !== 'string' || !TRUST_TIERS.includes(trustTier)) {
+      throw new Error(`addCapture: unknown trust tier ${JSON.stringify(trustTier)} (want one of ${TRUST_TIERS.join(', ')})`);
+    }
+    if (trustTier === TRUST_TIER.SYNTHESIZED) throw new Error(`addCapture: trust tier ${trustTier} cannot be written by a caller: the Mind owns it`);
+    if (data != null && (typeof data !== 'object' || Array.isArray(data))) {
+      throw new Error('addCapture: trustTier needs data to be an object (or omitted) to carry it');
+    }
+    data = { ...(data || {}), trust_tier: trustTier };
+  }
   const payload = data == null ? null : JSON.stringify(data);
 
   const maxBytes = Math.max(1024, parseInt(process.env.ELIFANT_MAX_CAPTURE_BYTES, 10) || 1024 * 1024);
@@ -2486,32 +2891,42 @@ async function deleteReviewLesson(id) {
 /**
  * Seed the brain from a Spore payload.
  * Idempotent — ON CONFLICT DO NOTHING on every insert. Pattern-layer data only.
+ * Takes a `pre-action` snapshot BEFORE the first write and fails closed (a failed snapshot throws, nothing is
+ * written). `options.snapshot === false` skips it (the caller then owns the promise); `options.receipt === true`
+ * returns { count, snapshot_id } instead of the bare count.
+ * `count` is the rows this call wrote: a row already present is skipped and not counted. `spore_seeded_at` is written
+ * when it is absent or at least one row landed (elifant#22).
  * @param {Object} sporeData - { state: [{key, value}], memories: [{filename, content}], steering: [...] }
+ * @param {{snapshot?: boolean, receipt?: boolean}} [options]
  */
-async function seedFromSpore(sporeData) {
+async function seedFromSpore(sporeData, options = {}) {
   _ensure();
+  if (!sporeData || typeof sporeData !== 'object') throw new Error('seedFromSpore: sporeData required');
+  const snap = await _preBulkSnapshot('seedFromSpore', options && options.snapshot);
   const ts = _ts();
   let count = 0;
 
   if (sporeData.state) {
     for (const s of sporeData.state) {
-      await _db.query(`
+      const r = await _db.query(`
         INSERT INTO state (key, value, updated_by, updated_at, layer, anonymizable)
         VALUES ($1, $2, 'spore', $3, 'pattern', true)
         ON CONFLICT(key) DO NOTHING
+        RETURNING 1
       `, [s.key, s.value, ts]);
-      count++;
+      count += r.rows.length;
     }
   }
 
   if (sporeData.memories) {
     for (const m of sporeData.memories) {
-      await _db.query(`
+      const r = await _db.query(`
         INSERT INTO memories (filename, content, updated_by, updated_at, layer, anonymizable)
         VALUES ($1, $2, 'spore', $3, 'pattern', true)
         ON CONFLICT(filename) DO NOTHING
+        RETURNING 1
       `, [m.filename, m.content, ts]);
-      count++;
+      count += r.rows.length;
     }
   }
 
@@ -2527,22 +2942,23 @@ async function seedFromSpore(sporeData) {
     // exists to prevent. It stays under the grandfather clause permanently,
     // not provisionally. New code should prefer proposeSteering() + grantSteering().
     for (const s of sporeData.steering) {
-      await _db.query(`
+      const r = await _db.query(`
         INSERT INTO steering (id, name, content, mode, match_pattern, priority, enabled, layer, created_at, updated_at)
         VALUES ($1, $2, $3, $4, $5, $6, true, 'pattern', $7, $7)
         ON CONFLICT(id) DO NOTHING
+        RETURNING 1
       `, [s.id, s.name, s.content, s.mode || 'always', s.match_pattern || null, s.priority || 0, ts]);
-      count++;
+      count += r.rows.length;
     }
   }
 
   await _db.query(`
     INSERT INTO brain_meta (key, value) VALUES ('spore_seeded_at', $1)
-    ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+    ON CONFLICT(key) ${count > 0 ? 'DO UPDATE SET value = EXCLUDED.value' : 'DO NOTHING'}
   `, [ts]);
 
   _debug(`[brain] seeded ${count} items from Spore`);
-  return count;
+  return (options && options.receipt === true) ? { count, snapshot_id: snap ? snap.snapshot_id : null } : count;
 }
 
 /** Check if this brain has been seeded from a Spore. Returns the timestamp or null. */
@@ -3032,8 +3448,8 @@ async function exportBrain(options = {}) {
  *   - 'newer-wins'   — compare updated_at, take whichever is newer (default)
  *
  * review_lessons has a serial id (no natural key) — every row imports as a
- * new insert. brain_meta is small kv — newer-wins applies if both bowls have
- * the same key. substrate_identity in brain_meta is NEVER overwritten —
+ * new insert. brain_meta is small kv — a key the importing bowl already holds is
+ * skipped, whatever the trust or the conflict policy. substrate_identity in brain_meta is NEVER overwritten —
  * the importing bowl keeps its own identity. The exported substrate_identity
  * is reported in the return manifest for audit.
  *
@@ -3048,9 +3464,10 @@ async function exportBrain(options = {}) {
  *   (never a silent clobber); tombstones propagate (a delete dominates a stale
  *   present-row); a delete-vs-edit keeps the edit. Returns `conflict_copies`.
  * @param {Array<'instance'|'pattern'|'any'>} [input.layer_filter] — default ['any']
+ * @param {boolean} [input.snapshot=true]    — K4: take a `pre-action` snapshot before the first write (fails closed; none for a soul rejected before it writes). `false` skips it: the caller then owns the promise. The receipt's snapshot_id is returned.
  * @param {boolean} [input.allow_unsigned]   — opt in to importing an UNSIGNED soul
  * @param {boolean} [input.allow_replay]     — opt in to a strictly-older export from a known keyholder (anti-replay override)
- * @param {boolean} [input.trust_sender]     — bless a first-contact/known keyholder as trusted
+ * @param {boolean} [input.trust_sender]     — bless a first-contact/known keyholder as trusted. Without it (and without tier_policy:'preserve'), a sender the keyholder has not trusted only ADDS rows: it never replaces or deletes a more-trusted local row, under any conflict policy (F06). The count is returned as refused_untrusted.
  * @param {boolean} [input.accept_key_change]— accept a deliberate signing-key rotation for a pinned identity
  * @param {'demote'|'preserve'} [input.tier_policy='demote'] — decision-b: 'demote' floors a foreign soul's rows at tier-3 (observed-external); 'preserve' keeps their tiers (the attended "I trust this keyholder" import). A self round-trip always preserves.
  * @returns {Promise<{imported: object, skipped: number, conflicts: number, manifest: object}>}
@@ -3191,19 +3608,30 @@ async function importBrain(input) {
   // (TOFU); a later soul claiming the same identity with a different key is
   // impersonation and is rejected unless the keyholder confirms a rotation.
   let senderTrust = null;
+  let knownTrusted = false;   // the pinned keyholder's `trusted` flag, when there is one
+  let refusedUntrusted = 0;   // F06: rows an untrusted sender was not allowed to replace or delete
   const imported = { state: 0, memories: 0, steering: 0, review_lessons: 0 };
   let skipped = 0;
   let conflicts = 0;
   let conflictCopies = 0; // merge policy: concurrent-edit losers preserved as copies
 
-  // F (0.14.0) — apply the trust-anchor writes + ALL row mutations atomically.
-  // PGlite is a single connection, so BEGIN/COMMIT here makes the whole import
-  // all-or-nothing: a malformed row, a constraint violation, a bad brain_meta blob
-  // (parsed last), or a crash mid-apply can no longer leave a half-imported bowl
-  // with the keyholder high-water already advanced. Any throw rolls back.
-  await _db.query('BEGIN');
-  let _committed = false;
-  try {
+  // K4 — a `pre-action` snapshot before the FIRST write, and only once validation has ended: a soul rejected for a bad
+  // signature, a replay, a spoofed identity or an unconfirmed key change throws before any call to this, so it takes
+  // none. It runs inside the transaction below, which has written nothing yet when it is first called, so the dump is of
+  // committed state. FAILS CLOSED: if it throws, the import throws, the transaction rolls back and nothing was written.
+  // `input.snapshot === false` skips it (the caller owns the promise).
+  let preImportSnapshot = null;
+  const snapshotBeforeFirstWrite = async () => {
+    if (preImportSnapshot || input.snapshot === false) return;
+    preImportSnapshot = await _preBulkSnapshot('importBrain', true);
+  };
+
+  // F (0.14.0) — apply the trust-anchor writes + ALL row mutations atomically: a
+  // malformed row, a constraint violation, a bad brain_meta blob (parsed last), or a
+  // crash mid-apply can never leave a half-imported bowl with the keyholder high-water
+  // already advanced. Any throw rolls back, and rolls back only the import's own writes
+  // (_asOneTransaction).
+  await _asOneTransaction(async () => {
   if (signatureStatus === 'verified') {
     const senderId = manifest.substrate_identity || null;
     const senderKey = (manifest.signature && manifest.signature.keyholder_public_key) || null;
@@ -3248,11 +3676,12 @@ async function importBrain(input) {
       const known = await _lookupKeyholder(senderId);
       if (!known) {
         // First contact: pin the key (TOFU), accept-and-flag, seed the high-water +
-        // the last-accepted signature. NOTE (red-team 2026-06-10): sender_trust is
-        // currently ADVISORY — the row loops below apply regardless of trust. The
-        // demotion/quarantine of a non-trusted sender's claims is the trust_tier work
-        // in Phase A.1 (decision-b); until it lands, a caller MUST gate on
-        // sender_trust itself — a first SUMMON of a hostile soul still writes its rows.
+        // the last-accepted signature. sender_trust was ADVISORY until F06 (2026-11-27):
+        // the row loops applied regardless of it, and it was only returned after COMMIT,
+        // so a caller could not gate on it. A sender the keyholder has not trusted now
+        // ADDS rows (demoted) and never replaces or deletes a more-trusted local row
+        // (_untrustedRowRefused); the count comes back as refused_untrusted.
+        await snapshotBeforeFirstWrite();
         await _db.query(
           `INSERT INTO keyholders (substrate_identity, public_key, display_name, trusted, first_seen, last_seen, last_exported_at, last_signature)
            VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT(substrate_identity) DO NOTHING`,
@@ -3278,6 +3707,7 @@ async function importBrain(input) {
             : `exported_at ${manifest.exported_at} is older than the high-water ${known.last_exported_at}`;
           throw new Error(`importBrain: refusing to import — this soul looks like a replay (${detail}) from keyholder ${senderId}. Pass allow_replay:true to import it deliberately.`);
         }
+        await snapshotBeforeFirstWrite();
         await _db.query('UPDATE keyholders SET last_seen = $1 WHERE substrate_identity = $2', [_ts(), senderId]);
         // Advance the high-water + last-accepted signature to the newest soul we accept.
         if (!Number.isFinite(knownMs) || incomingMs > knownMs) {
@@ -3287,6 +3717,7 @@ async function importBrain(input) {
           await _db.query('UPDATE keyholders SET trusted = true WHERE substrate_identity = $1', [senderId]);
         }
         senderTrust = (known.trusted || input.trust_sender === true) ? 'trusted' : 'known-untrusted';
+        knownTrusted = Boolean(known.trusted);
       } else {
         // Same identity, DIFFERENT key — impersonation or an unconfirmed rotation.
         if (input.accept_key_change === true) {
@@ -3297,11 +3728,13 @@ async function importBrain(input) {
           // is the keyholder vouching "same me, new key" (Steve, 2026-06-10).
           const knownMs = _parseStamp(known.last_exported_at);
           const keepStamp = (Number.isFinite(knownMs) && knownMs >= incomingMs) ? known.last_exported_at : manifest.exported_at;
+          await snapshotBeforeFirstWrite();
           await _db.query(
             'UPDATE keyholders SET public_key = $1, last_seen = $2, last_exported_at = $3, last_signature = $4 WHERE substrate_identity = $5',
             [senderKey, _ts(), keepStamp, senderSig, senderId]
           );
           senderTrust = 'key-rotated';
+          knownTrusted = Boolean(known.trusted);
         } else {
           throw new Error(`importBrain: refusing to import — substrate_identity ${senderId} presents a DIFFERENT signing key than the one pinned (possible impersonation). Pass accept_key_change:true to accept a deliberate key rotation.`);
         }
@@ -3316,12 +3749,27 @@ async function importBrain(input) {
   // ("I trust this keyholder, keep their tiers"). _resolveImportTier floors each row.
   // The READ/inject path honoring these tiers is slice 2; this only tags + carries.
   const tierPolicy = (senderTrust === 'self' || input.tier_policy === 'preserve') ? 'preserve' : 'demote';
+  // F06: may this sender's rows replace or delete what this bowl already holds? Only my
+  // own export, a keyholder already marked trusted, or one the caller vouches for now.
+  // An unsigned soul has no keyholder to trust, so only trust_sender can vouch for it.
+  const isSelf = senderTrust === 'self';
+  const senderTrusted = isSelf || knownTrusted || input.trust_sender === true;
+  const senderShort = signatureStatus === 'verified' ? String(manifest.substrate_identity).replace(/[^A-Za-z0-9]/g, '').slice(0, 8) : '';
+  const importWriter = IMPORT_WRITER + (senderShort || 'unsigned');
+
+  await snapshotBeforeFirstWrite();   // a no-op when a branch above already took it (unsigned and 'skip' souls reach here first)
 
   // ── state ────────────────────────────────────────────────────────────
   if (byName['state.jsonl']) {
     const rows = _parseJsonl(byName['state.jsonl']);
     for (const row of rows) {
       if (!_layerOk(row, layerFilter)) { skipped++; continue; }
+      _sanitizeImportRowStamps(row, 'state', isSelf);
+      _nameImportWriter(row, isSelf, importWriter);
+      if (!senderTrusted) {
+        const held = (await _db.query('SELECT trust_tier, updated_by, deleted_at FROM state WHERE key = $1', [row.key])).rows[0] || null;
+        if (_untrustedRowRefused(held, row, tierPolicy)) { if (held) conflicts++; refusedUntrusted++; skipped++; continue; }
+      }
       if (conflict === 'merge') {
         // Full column set: when this local row LOSES an edit-vs-edit conflict it is
         // re-written as a conflict-copy via _mergeWriteState(ex, ...), which needs
@@ -3349,11 +3797,11 @@ async function importBrain(input) {
         imported.state++;
         continue;
       }
-      const existing = await _db.query('SELECT updated_at FROM state WHERE key = $1', [row.key]);
+      const existing = await _db.query('SELECT updated_at, deleted_at FROM state WHERE key = $1', [row.key]);
       if (existing.rows[0]) {
         conflicts++;
         if (conflict === 'skip') { skipped++; continue; }
-        if (conflict === 'newer-wins' && existing.rows[0].updated_at >= row.updated_at) { skipped++; continue; }
+        if (conflict === 'newer-wins' && !_newerWinsAccepts(existing.rows[0], row)) { skipped++; continue; }
       }
       await _db.query(`
         INSERT INTO state (key, value, updated_by, updated_at, layer, anonymizable, trust_tier, version_vector, content_hash, deleted_at)
@@ -3368,7 +3816,7 @@ async function importBrain(input) {
           version_vector = EXCLUDED.version_vector,
           content_hash = EXCLUDED.content_hash,
           deleted_at = EXCLUDED.deleted_at
-      `, [row.key, row.value, row.updated_by || 'import', row.updated_at || _ts(), row.layer || 'instance', row.anonymizable !== false, _resolveImportTier(row.trust_tier, tierPolicy), row.version_vector || '{}', row.content_hash || _sha256(row.value), row.deleted_at || null]);
+      `, [row.key, _forStorage(row.value, row.deleted_at), row.updated_by || 'import', row.updated_at || _ts(), row.layer || 'instance', row.anonymizable !== false, _resolveImportTier(row.trust_tier, tierPolicy), row.version_vector || '{}', row.content_hash || _sha256(row.value), row.deleted_at || null]);
       imported.state++;
     }
   }
@@ -3378,6 +3826,12 @@ async function importBrain(input) {
     const rows = _parseJsonl(byName['memories.jsonl']);
     for (const row of rows) {
       if (!_layerOk(row, layerFilter)) { skipped++; continue; }
+      _sanitizeImportRowStamps(row, 'memories', isSelf);
+      _nameImportWriter(row, isSelf, importWriter);
+      if (!senderTrusted) {
+        const held = (await _db.query('SELECT trust_tier, updated_by, deleted_at FROM memories WHERE filename = $1', [row.filename])).rows[0] || null;
+        if (_untrustedRowRefused(held, row, tierPolicy)) { if (held) conflicts++; refusedUntrusted++; skipped++; continue; }
+      }
       if (conflict === 'merge') {
         // Full column set (see the state merge note): a local-loser conflict-copy
         // must preserve layer/updated_by/trust_tier/anonymizable.
@@ -3400,11 +3854,11 @@ async function importBrain(input) {
         imported.memories++;
         continue;
       }
-      const existing = await _db.query('SELECT updated_at FROM memories WHERE filename = $1', [row.filename]);
+      const existing = await _db.query('SELECT updated_at, deleted_at FROM memories WHERE filename = $1', [row.filename]);
       if (existing.rows[0]) {
         conflicts++;
         if (conflict === 'skip') { skipped++; continue; }
-        if (conflict === 'newer-wins' && existing.rows[0].updated_at >= row.updated_at) { skipped++; continue; }
+        if (conflict === 'newer-wins' && !_newerWinsAccepts(existing.rows[0], row)) { skipped++; continue; }
       }
       await _db.query(`
         INSERT INTO memories (filename, content, updated_by, updated_at, layer, anonymizable, trust_tier, version_vector, content_hash, deleted_at)
@@ -3418,8 +3872,11 @@ async function importBrain(input) {
           trust_tier = EXCLUDED.trust_tier,
           version_vector = EXCLUDED.version_vector,
           content_hash = EXCLUDED.content_hash,
-          deleted_at = EXCLUDED.deleted_at
-      `, [row.filename, row.content, row.updated_by || 'import', row.updated_at || _ts(), row.layer || 'instance', row.anonymizable !== false, _resolveImportTier(row.trust_tier, tierPolicy), row.version_vector || '{}', row.content_hash || _sha256(row.content), row.deleted_at || null]);
+          deleted_at = EXCLUDED.deleted_at,
+          embedding = CASE WHEN EXCLUDED.deleted_at IS NOT NULL OR memories.content IS DISTINCT FROM EXCLUDED.content
+                           THEN NULL ELSE memories.embedding END,
+          neighbours_at = CASE WHEN memories.content IS DISTINCT FROM EXCLUDED.content THEN NULL ELSE memories.neighbours_at END
+      `, [row.filename, _forStorage(row.content, row.deleted_at), row.updated_by || 'import', row.updated_at || _ts(), row.layer || 'instance', row.anonymizable !== false, _resolveImportTier(row.trust_tier, tierPolicy), row.version_vector || '{}', row.content_hash || _sha256(row.content), row.deleted_at || null]);
       imported.memories++;
     }
   }
@@ -3429,6 +3886,11 @@ async function importBrain(input) {
     const rows = _parseJsonl(byName['steering.jsonl']);
     for (const row of rows) {
       if (!_layerOk(row, layerFilter)) { skipped++; continue; }
+      _sanitizeImportRowStamps(row, 'steering', isSelf);
+      if (!senderTrusted) {
+        const held = (await _db.query('SELECT trust_tier, deleted_at, granted_by, origin FROM steering WHERE id = $1', [row.id])).rows[0] || null;
+        if (_untrustedRowRefused(held, row, tierPolicy)) { if (held) conflicts++; refusedUntrusted++; skipped++; continue; }
+      }
       if (conflict === 'merge') {
         // Full column set (see the state merge note). CRITICAL: steering.name is
         // NOT NULL, so a narrow SELECT here made a local-loser conflict-copy insert
@@ -3452,11 +3914,11 @@ async function importBrain(input) {
         imported.steering++;
         continue;
       }
-      const existing = await _db.query('SELECT updated_at FROM steering WHERE id = $1', [row.id]);
+      const existing = await _db.query('SELECT updated_at, deleted_at FROM steering WHERE id = $1', [row.id]);
       if (existing.rows[0]) {
         conflicts++;
         if (conflict === 'skip') { skipped++; continue; }
-        if (conflict === 'newer-wins' && existing.rows[0].updated_at >= row.updated_at) { skipped++; continue; }
+        if (conflict === 'newer-wins' && !_newerWinsAccepts(existing.rows[0], row)) { skipped++; continue; }
       }
       // origin/granted_by/granted_at/proposal_id are written NULL, on insert AND
       // on conflict (elifant#11). A grant is a LOCAL act by the LOCAL keyholder
@@ -3502,6 +3964,9 @@ async function importBrain(input) {
     const rows = _parseJsonl(byName['review_lessons.jsonl']);
     for (const row of rows) {
       if (!_layerOk(row, layerFilter)) { skipped++; continue; }
+      _sanitizeImportRowStamps(row, 'review_lessons', isSelf);
+      // A lesson is a rule and carries no tier that could mark it as someone else's, so only a trusted sender adds one.
+      if (!senderTrusted) { refusedUntrusted++; skipped++; continue; }
       await _db.query(`
         INSERT INTO review_lessons (task_type, rule, source_item_id, layer, created_at)
         VALUES ($1, $2, $3, $4, $5)
@@ -3521,24 +3986,21 @@ async function importBrain(input) {
     const incomingMeta = JSON.parse(byName['brain_meta.json'].toString('utf8'));
     for (const [k, v] of Object.entries(incomingMeta)) {
       if (!BRAIN_META_EXPORTABLE.has(k)) continue;
-      await _db.query(`
+      // No sender, trusted or not, renames or re-dates what this bowl already holds (elifant#21): an import only fills a key
+      // the local brain lacks. Both allowlisted keys are local facts (this bowl's name, when it was seeded); neither is a
+      // version a sender must be able to set, so there is no overwrite allow-list.
+      const written = await _db.query(`
         INSERT INTO brain_meta (key, value) VALUES ($1, $2)
-        ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
+        ON CONFLICT(key) DO NOTHING
+        RETURNING key
       `, [k, v]);
+      if (!written.rows.length) { if (!senderTrusted) refusedUntrusted++; skipped++; }
     }
   }
-
-    await _db.query('COMMIT');
-    _committed = true;
-  } finally {
-    // Any throw above (validation, replay reject, bad row, malformed brain_meta,
-    // constraint violation) leaves the import wholly un-applied — the high-water
-    // never moves on a failed import. See F (0.14.0).
-    if (!_committed) { try { await _db.query('ROLLBACK'); } catch { /* nothing to undo */ } }
-  }
+  });
 
   _debug(`[brain] importBrain: imported ${JSON.stringify(imported)}, skipped ${skipped}, conflicts ${conflicts}`);
-  return { imported, skipped, conflicts, conflict_copies: conflictCopies, manifest, signature_status: signatureStatus, sender_trust: senderTrust };
+  return { imported, skipped, conflicts, conflict_copies: conflictCopies, refused_untrusted: refusedUntrusted, manifest, signature_status: signatureStatus, sender_trust: senderTrust, snapshot_id: preImportSnapshot ? preImportSnapshot.snapshot_id : null };
 }
 
 // ── SNAPSHOT / ROLLBACK / LIST_SNAPSHOTS / HEALTH (Elifantic protocol v0.1) ──
@@ -3709,14 +4171,14 @@ async function _mergeWriteState(r, { tierPolicy, keyOverride, vv, deleted } = {}
   await _db.query(`INSERT INTO state (key,value,updated_by,updated_at,layer,anonymizable,trust_tier,version_vector,content_hash,deleted_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at,layer=EXCLUDED.layer,anonymizable=EXCLUDED.anonymizable,trust_tier=EXCLUDED.trust_tier,version_vector=EXCLUDED.version_vector,content_hash=EXCLUDED.content_hash,deleted_at=EXCLUDED.deleted_at`,
-    [keyOverride || r.key, r.value, r.updated_by || 'import', r.updated_at || _ts(), r.layer || 'instance', r.anonymizable !== false, _resolveImportTier(r.trust_tier, tierPolicy),
+    [keyOverride || r.key, _forStorage(r.value, deleted !== undefined ? deleted : r.deleted_at), r.updated_by || 'import', r.updated_at || _ts(), r.layer || 'instance', r.anonymizable !== false, _resolveImportTier(r.trust_tier, tierPolicy),
      vv !== undefined ? vv : (r.version_vector || '{}'), r.content_hash || _sha256(r.value), deleted !== undefined ? deleted : (r.deleted_at || null)]);
 }
 async function _mergeWriteMemory(r, { tierPolicy, keyOverride, vv, deleted } = {}) {
   await _db.query(`INSERT INTO memories (filename,content,updated_by,updated_at,layer,anonymizable,trust_tier,version_vector,content_hash,deleted_at,embedding)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL)
     ON CONFLICT(filename) DO UPDATE SET content=EXCLUDED.content,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at,layer=EXCLUDED.layer,anonymizable=EXCLUDED.anonymizable,trust_tier=EXCLUDED.trust_tier,version_vector=EXCLUDED.version_vector,content_hash=EXCLUDED.content_hash,deleted_at=EXCLUDED.deleted_at,embedding=NULL`,
-    [keyOverride || r.filename, r.content, r.updated_by || 'import', r.updated_at || _ts(), r.layer || 'instance', r.anonymizable !== false, _resolveImportTier(r.trust_tier, tierPolicy),
+    [keyOverride || r.filename, _forStorage(r.content, deleted !== undefined ? deleted : r.deleted_at), r.updated_by || 'import', r.updated_at || _ts(), r.layer || 'instance', r.anonymizable !== false, _resolveImportTier(r.trust_tier, tierPolicy),
      vv !== undefined ? vv : (r.version_vector || '{}'), r.content_hash || _sha256(r.content), deleted !== undefined ? deleted : (r.deleted_at || null)]);
 }
 // Same origin/grant-clearing rule as importBrain's one-shot steering path
@@ -3844,11 +4306,12 @@ function _applyRetention(exemptIds = []) {
   receipts.sort((a, b) => (_parseStamp(b.exported_at) || 0) - (_parseStamp(a.exported_at) || 0)); // newest first
   const keep = [];
   const seen = new Set();
+  const recent = new Set();   // kept for being new: what gives way first over the cap
   for (const r of receipts) {
     if (exempt.has(r.snapshot_id)) { keep.push(r); continue; }
     const ms = _parseStamp(r.exported_at);
     const ageDays = Number.isFinite(ms) ? (now - ms) / _DAY_MS : 0;
-    if (ageDays <= SNAP_RETENTION.recentDays) { keep.push(r); continue; }
+    if (ageDays <= SNAP_RETENTION.recentDays) { keep.push(r); recent.add(r.snapshot_id); continue; }
     let bucket;
     if (ageDays <= SNAP_RETENTION.dailyDays) bucket = 'D' + Math.floor(ms / _DAY_MS);
     else if (ageDays <= SNAP_RETENTION.weeklyDays) bucket = 'W' + Math.floor(ms / (_DAY_MS * 7));
@@ -3857,12 +4320,17 @@ function _applyRetention(exemptIds = []) {
   }
   if (keep.length > SNAP_RETENTION.hardCap) {
     let over = keep.length - SNAP_RETENTION.hardCap;
-    const capped = [];
-    for (let i = keep.length - 1; i >= 0; i--) { // drop oldest non-exempt first
-      if (over > 0 && !exempt.has(keep[i].snapshot_id)) { over--; continue; }
-      capped.push(keep[i]);
+    const dropped = new Set();
+    // Oldest first, never an exempt one; the recent pile before the daily, weekly and monthly restore points (elifant#70):
+    // a loop that imports often makes hundreds of snapshots in a week, and they must not push out last month's.
+    for (const fromRecent of [true, false]) {
+      for (let i = keep.length - 1; i >= 0 && over > 0; i--) {
+        const id = keep[i].snapshot_id;
+        if (exempt.has(id) || dropped.has(id) || recent.has(id) !== fromRecent) continue;
+        dropped.add(id); over--;
+      }
     }
-    capped.reverse();
+    const capped = keep.filter(r => !dropped.has(r.snapshot_id));
     keep.length = 0; keep.push(...capped);
   }
   const keepIds = new Set(keep.map(r => r.snapshot_id));
@@ -4070,7 +4538,7 @@ async function _rollbackReplace(receipt, buf) {
       // brain isn't left offline; no changes were applied.
       _clearJournal();
       try { _rmDir(newDir); } catch { /* best effort */ }
-      _db = _newPglite(brainDir); await _applySchema(_db); _ready = true;
+      _db = _armPGlite(_newPglite(brainDir)); await _applySchema(_db); _ready = true;
       throw new Error(`rollback replace: directory swap blocked (${e.message}); live brain intact, no changes applied`);
     }
     // rename#2: if this fails after retries, brain/ is missing but the journal +
@@ -4078,7 +4546,7 @@ async function _rollbackReplace(receipt, buf) {
     _renameRetry(newDir, brainDir);
     _clearJournal(); // brain/ is the restored store; past the no-empty-bootstrap risk
 
-    _db = _newPglite(brainDir);
+    _db = _armPGlite(_newPglite(brainDir)); // armed like init's: guarded, and importBrain's calls find their transaction
     await _applySchema(_db);
     _ready = true;
     _rmDir(oldDir);
@@ -4546,6 +5014,8 @@ const _keeper = _keeperModule.createKeeper({
   // hands the Keeper a write path into steering.
   proposeSteering,
   getSteering,
+  // 0.27.0 — read-only: the owner-name tokens for the Guard's one seam.
+  ownerNames: getOwnerNames,
 });
 
 // ── the Mind (0.23.0 — elifant#5) ─────────────────────────────────────────
@@ -4566,6 +5036,7 @@ const _mind = _mindModule.createMind({
   ts: _ts,
   trustTier: TRUST_TIER,
   archiveReason: ARCHIVE_REASON, // elifant#9 — _retire() tags its archive 'mind-retirement'
+  ownerNames: getOwnerNames,     // 0.27.0 — read-only, for the Guard's one seam
 });
 
 // ── Decay (elifant#9) ──────────────────────────────────────────────────────
@@ -4645,11 +5116,36 @@ const _guardModule = require('./guard');
 /** The Mind's liveness: day N, forming/hardened/retired counts, last receipt. */
 async function mindStatus() { _ensure(); return _mind.status(); }
 
+// _internal.query is for reading. A write through it skips every rule the public API enforces. Unless the test suite
+// switched it on (ELIFANT_TEST_INTERNALS=1) there are two fences: the text must be one plain SELECT, and it runs inside
+// a READ ONLY transaction, which the database itself enforces (a SELECT that calls setval() or nextval() is refused).
+function _internalSqlGuard(sql) {
+  if (process.env.ELIFANT_TEST_INTERNALS === '1') return;
+  const text = String(sql).replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ').trim().replace(/;\s*$/, '');
+  if (!/^select\b/i.test(text) || text.includes(';')) {
+    throw new Error('_internal.query is read-only: one SELECT statement (use ELIFANT_TEST_INTERNALS=1 in a test run to write)');
+  }
+}
+
+function _internalQuery(sql, params) {
+  _internalSqlGuard(sql);
+  _ensure();
+  if (process.env.ELIFANT_TEST_INTERNALS === '1') return _db.query(sql, params);
+  // PGlite serialises transactions, so nothing else runs inside this one; it is rolled back whatever happens.
+  return _db.transaction(async (tx) => {
+    await tx.query('SET TRANSACTION READ ONLY');
+    return tx.query(sql, params);
+  });
+}
+
 module.exports = {
   init,
   dbPath,
   getName,
   setName,
+  // 0.27.0 — the names that mean the keyholder (the Guard's one seam)
+  getOwnerNames,
+  setOwnerNames,
   getEmbedMeta,
   setEmbedMeta,
   migrateEmbedDim,
@@ -4661,9 +5157,13 @@ module.exports = {
   setMemory,
   setMemoryEmbedding,
   getMemoriesNeedingEmbedding,
+  countMemoriesNeedingEmbedding,
   searchMemories,
   // v0.18.0 — canonical relevance floors (one source of "close enough", named tiers)
   RELEVANCE_FLOORS,
+  SEARCH_TEXT_ONLY,
+  // K3 — the valid trust-tier names, most trusted first
+  TRUST_TIERS,
   isRelevant,
   filterRelevant,
   // elifant#8 — reinforcement: which callers count as a real recall, and the
@@ -4678,6 +5178,8 @@ module.exports = {
   // into an AI-facing context block ('plain' | 'mark-third-party' | 'hold')
   injectDisposition: _guardModule.injectDisposition,
   deleteMemory,
+  // 0.27.0 — re-file a row under another trust tier, touching nothing else
+  setMemoryTier,
   pruneTombstones,
   getAllMemories,
   // v0.6.0 — memory curation (pin + archive)
@@ -4749,7 +5251,9 @@ module.exports = {
     sha256: _sha256,
     // Read-through to the live PGlite, so tests can assert on columns the public
     // API doesn't surface (version_vector, deleted_at, conflict-copies). Test-only.
-    query: (sql, params) => { _ensure(); return _db.query(sql, params); },
+    // Without ELIFANT_TEST_INTERNALS=1 it is READ-ONLY: one SELECT statement, in a READ ONLY transaction. Unrestricted
+    // SQL here bypassed tombstones, version vectors and the deleteCaptures empty-filter guard (audit 2026-07-21).
+    query: _internalQuery,
     // crypto-04 — expose the seal/open primitives so tests can prove the sealed
     // envelope round-trips and rejects a wrong passphrase. Test-only.
     sealPrivatePem: _sealPrivatePem,

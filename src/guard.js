@@ -35,6 +35,25 @@
  * of dials"). If a future setting must tune this, it belongs in a NEW,
  * deliberate seam with its own review — not in an argument.
  *
+ * THE ONE SEAM (0.27.0) — OWNER NAMES. The name detector
+ * reads every mid-sentence capitalized word as a person, so a memory that
+ * names the keyholder ("Sam prefers short replies") was held as being about
+ * someone else: wrapped on inject and barred from the ladder forever. The
+ * detectors now take an optional second argument `{ ownerNames }` — the
+ * tokens that mean the keyholder — and those tokens stop counting as a
+ * third-party NAME. That is the whole of it, by construction:
+ *   - it removes name tokens only. Pronouns, relation nouns, the domain
+ *     denylist and the crisis lexicon never consult it;
+ *   - any other capitalized name in the same text still counts, so "Sam told
+ *     Dave" is still about Dave;
+ *   - the list is validated by normalizeOwnerNames() (letters only, at most
+ *     OWNER_NAME_MAX tokens, never a pronoun or a relation noun) and is set
+ *     by the keyholder through the kernel's setOwnerNames() — the Keeper and
+ *     the Mind can read it and have no path to write it;
+ *   - omitted, every detector behaves exactly as before.
+ * It still reads no state, env, or tick config itself: the caller hands the
+ * names in, so this module stays pure.
+ *
  * DETERMINISTIC AND MODEL-FREE, like everything above the retrieval line:
  * lexicons and token arithmetic only (same INV as keeper.js/mind.js). That
  * buys auditable behavior and costs recall at the edges — known misses are
@@ -134,6 +153,52 @@ const CRISIS_TERMS = [
 // it survives YOINK/SUMMON because it travels with the row.
 const THIRD_PARTY_MARK = 'about: a third party (observations only — never a verdict)';
 
+// ── owner names (the one seam — see the header) ─────────────────────────────
+
+// How many name tokens may mean the keyholder. A first name, a last name, a
+// nickname or two — enough for a person, too few to exempt a contact list.
+const OWNER_NAME_MAX = 12;
+
+/**
+ * Turn what the keyholder typed ("Sam Okafor", ["Sam", "Sammy"]) into the
+ * lowercase letter-only tokens the name detector compares against. Throws on
+ * anything that would widen the seam past its purpose: a pronoun or relation
+ * noun (which would switch off a different check), or more than
+ * OWNER_NAME_MAX tokens. Tokens shorter than two letters are dropped — the
+ * name shape the detector matches is a capital followed by lowercase.
+ */
+function normalizeOwnerNames(input) {
+  const list = input == null ? [] : (Array.isArray(input) ? input : [input]);
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') throw new Error('owner names must be strings');
+    // Letters of any script, accents kept (NFC first, so "é" is one letter however it was typed): the detector reads a memory's names the same way
+    // (nameTokens), and a name cut at its accent ("José" -> "jos") would store a fragment that is somebody else's whole name (elifant#87).
+    for (const tok of item.normalize('NFC').toLowerCase().split(/[^\p{L}\p{M}]+/u)) {
+      if (tok.length < 2 || out.includes(tok)) continue;
+      if (PRONOUNS.has(tok) || RELATION_NOUNS.has(tok)) {
+        throw new Error(`"${tok}" cannot be an owner name: it is a word the guard reads as another person`);
+      }
+      out.push(tok);
+    }
+  }
+  if (out.length > OWNER_NAME_MAX) {
+    throw new Error(`at most ${OWNER_NAME_MAX} owner name tokens (got ${out.length})`);
+  }
+  return out;
+}
+
+// The detectors' view of `{ ownerNames }`: a Set of already-normalized
+// tokens, or null. Anything that does not normalize is ignored rather than
+// trusted — a malformed list must fail toward "still a third party".
+function _ownerSet(ctx) {
+  const raw = ctx && ctx.ownerNames;
+  if (!raw) return null;
+  let names;
+  try { names = normalizeOwnerNames(raw instanceof Set ? [...raw] : raw); } catch { return null; }
+  return names.length ? new Set(names) : null;
+}
+
 // ── matching machinery ──────────────────────────────────────────────────────
 
 function _norm(text) {
@@ -156,17 +221,22 @@ const CRISIS_RES = _compile(CRISIS_TERMS);
 // proper names; sentence/line-initial ones are just how English capitalizes —
 // in isolation. thirdPartyCluster()'s cross-member pass upgrades initial
 // tokens that the same cluster establishes as names mid-sentence elsewhere.
-function nameTokens(text) {
+function nameTokens(text, ctx) {
+  const owner = _ownerSet(ctx);
   const mid = new Set();
   const initial = new Set();
-  const s = String(text || '');
-  const re = /[A-Z][a-z]+/g;
+  const s = String(text || '').normalize('NFC');
+  // A capital and the lowercase letters after it, of any script (the same letters normalizeOwnerNames keeps), so "José" is one token here as it is
+  // there. Ordinary English reads as before; a capitalized word with an accent is now a whole name, not a fragment (elifant#87).
+  const re = /\p{Lu}[\p{Ll}\p{M}]+/gu;
   let m;
   while ((m = re.exec(s)) !== null) {
     const word = m[0].toLowerCase();
     if (NOT_NAMES.has(word)) continue;
-    const prev = m.index > 0 ? s[m.index - 1] : '';
-    if (/[A-Za-z0-9'’]/.test(prev)) continue; // mid-word tail ("McDonald"), not a token start
+    if (owner && owner.has(word)) continue; // the keyholder's own name is not a third party
+    // Mid-word tail ("McDonald"), not a token start: the capital follows a letter (with its own marks), a digit or an apostrophe. A mark that
+    // follows something else (a variation selector or keycap glued to an emoji, "✔️Dave") is not part of a word, so the name still counts.
+    if (/(?:\p{L}\p{M}*|[\p{N}'’])$/u.test(s.slice(Math.max(0, m.index - 8), m.index))) continue;
     // Walk back over same-line whitespace and wrapper punctuation (quotes,
     // markdown markers) to the nearest hard boundary. Start-of-text, a
     // newline, or sentence punctuation means this capital is just how
@@ -191,12 +261,12 @@ function nameTokens(text) {
  * capitalization in isolation; the cluster-level pass in thirdPartyCluster
  * recovers it when any sibling text uses the name mid-sentence.
  */
-function thirdPartySignal(text) {
+function thirdPartySignal(text, ctx) {
   const words = _norm(text).match(/[a-z][a-z'’-]*/g) || [];
   for (const w of words) {
     if (PRONOUNS.has(w) || RELATION_NOUNS.has(w)) return true;
   }
-  return nameTokens(text).mid.size > 0;
+  return nameTokens(text, ctx).mid.size > 0;
 }
 
 /**
@@ -208,18 +278,18 @@ function thirdPartySignal(text) {
  * carries no signal alone, but the cluster that also says "so tired of
  * covering for Dave" has established who this is about.
  */
-function thirdPartyCluster(contents) {
+function thirdPartyCluster(contents, ctx) {
   const texts = (contents || []).map((c) => String(c || ''));
   if (!texts.length) return false;
   const established = new Set();
   const perText = texts.map((t) => {
-    const names = nameTokens(t);
+    const names = nameTokens(t, ctx);
     for (const w of names.mid) established.add(w);
     return { t, names };
   });
   let flagged = 0;
   for (const { t, names } of perText) {
-    if (thirdPartySignal(t) || [...names.initial].some((w) => established.has(w))) flagged++;
+    if (thirdPartySignal(t, ctx) || [...names.initial].some((w) => established.has(w))) flagged++;
   }
   return flagged >= Math.ceil(texts.length / 2);
 }
@@ -240,8 +310,8 @@ function crisisMatch(text) {
 }
 
 /** All three per-text verdicts at once: {thirdParty, domain, crisis}. */
-function guardVerdict(text) {
-  return { thirdParty: thirdPartySignal(text), domain: domainMatch(text), crisis: crisisMatch(text) };
+function guardVerdict(text, ctx) {
+  return { thirdParty: thirdPartySignal(text, ctx), domain: domainMatch(text), crisis: crisisMatch(text) };
 }
 
 /**
@@ -257,9 +327,11 @@ function guardVerdict(text) {
  *
  * Majority rule for domains mirrors the third-party rule: one chemo mention
  * inside a garden cluster must not strip the garden of its ladder.
- * Reads no options and no config — this is the permanent floor (#14).
+ * Reads no config — this is the permanent floor (#14). The optional second
+ * argument is the owner-names seam (see the header): it can only stop the
+ * keyholder's own name from counting as a third party.
  */
-function promotionGuard(contents) {
+function promotionGuard(contents, ctx) {
   const texts = (contents || []).map((c) => String(c || ''));
   if (!texts.length) return null;
   if (texts.some(crisisMatch)) return 'crisis';
@@ -272,7 +344,7 @@ function promotionGuard(contents) {
   for (const [d, n] of domainCounts) {
     if (n >= half) return 'domain:' + d;
   }
-  return thirdPartyCluster(texts) ? 'third-party' : null;
+  return thirdPartyCluster(texts, ctx) ? 'third-party' : null;
 }
 
 // ── inject policy (what AI-facing surfaces ask) ─────────────────────────────
@@ -299,11 +371,11 @@ function promotionGuard(contents) {
  * hardens into knowledge, and hiding the keyholder's own relevant health
  * note from their own conversation would be a different (wrong) product.
  */
-function injectDisposition(hit) {
+function injectDisposition(hit, ctx) {
   const content = hit && typeof hit.content === 'string' ? hit.content : '';
   if (crisisMatch(content)) return 'hold';
   const tier = String((hit && hit.trust_tier) || '');
-  const third = content.includes(THIRD_PARTY_MARK) || thirdPartySignal(content);
+  const third = content.includes(THIRD_PARTY_MARK) || thirdPartySignal(content, ctx);
   if (third) return tier.startsWith('tier-2') ? 'hold' : 'mark-third-party';
   return 'plain';
 }
@@ -317,5 +389,7 @@ module.exports = {
   promotionGuard,
   injectDisposition,
   nameTokens,
+  normalizeOwnerNames,
+  OWNER_NAME_MAX,
   THIRD_PARTY_MARK,
 };

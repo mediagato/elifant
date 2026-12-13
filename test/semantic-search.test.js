@@ -162,7 +162,7 @@ test('searchMemories rejects non-finite or missing queryEmbedding', async () => 
 
   await assert.rejects(
     brain.searchMemories({ k: 1 }),
-    /queryEmbedding is required/
+    /queryEmbedding or queryText is required/
   );
   await assert.rejects(
     brain.searchMemories({ queryEmbedding: [1, NaN, 3], k: 1 }),
@@ -400,7 +400,12 @@ test('re-saving identical content keeps the vector (no needless re-embed)', asyn
   await brain.close();
 });
 
-test('a tombstone resurrected with identical content keeps its vector', async () => {
+// CHANGED by elifantic/elifant#40 (K5). This test used to be "a tombstone resurrected with identical content
+// keeps its vector". A delete now empties the row, and that includes the vector (the vector is a copy of the
+// meaning of what was deleted), so there is no vector left to keep. What the test still guards is the same
+// thing from the other side: a resurrection with identical bytes must not LOSE a vector that is present, and
+// must not strand the row outside the backfill queue.
+test('a tombstone resurrected with identical content comes back live with no vector, queued for re-embedding (K5 wipes the vector on delete)', async () => {
   const dir = tmpDir();
   await brain.init(dir);
 
@@ -408,10 +413,21 @@ test('a tombstone resurrected with identical content keeps its vector', async ()
   await brain.setMemory('lazarus.md', 'come back', 'test', 'instance', vec);
   await brain.deleteMemory('lazarus.md');
 
-  // Resurrection with the same bytes: content unchanged, vector still valid.
+  // Resurrection with the same bytes: the content is back, and there is no vector to keep.
   await brain.setMemory('lazarus.md', 'come back', 'test', 'instance');
+  assert.equal((await brain.getMemory('lazarus.md')).content, 'come back');
+  assert.equal((await brain.searchMemories({ queryEmbedding: vec, k: 5 })).length, 0, 'the old vector is gone');
+  const queue = await brain.getMemoriesNeedingEmbedding(10);
+  assert.ok(queue.some((m) => m.filename === 'lazarus.md'), 'the row is back in the backfill queue');
 
-  const hits = await brain.searchMemories({ queryEmbedding: vec, k: 5 });
-  assert.equal(hits.length, 1, 'same-content resurrection must keep the vector');
+  // CONTROL: the same path with the delete left out keeps the vector, as it always did.
+  await brain.setMemory('control.md', 'stay', 'test', 'instance', normalize(axisVec(10)));
+  await brain.setMemory('control.md', 'stay', 'test', 'instance');
+  assert.equal((await brain.searchMemories({ queryEmbedding: normalize(axisVec(10)), k: 5 })).length, 1, 'an unchanged re-save keeps its vector');
+
+  // and once the backfill supplies one, the row is searchable again
+  await brain.setMemoryEmbedding('lazarus.md', vec);
+  const again = await brain.searchMemories({ queryEmbedding: vec, k: 5 });
+  assert.equal(again[0].filename, 'lazarus.md', 'the nearest hit is the resurrected row');
   await brain.close();
 });
